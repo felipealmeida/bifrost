@@ -17,6 +17,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	bifrost "github.com/maximhq/bifrost/core"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/overhead"
@@ -48,7 +49,12 @@ const (
 	inferenceAttemptFinalizationKey schemas.BifrostContextKey = "bf-prom-inference-attempt-finalization"
 	inferenceDispatchedAttemptsKey schemas.BifrostContextKey = "bf-prom-inference-dispatched-attempts"
 	inferenceTotalFallbacksKey      schemas.BifrostContextKey = "bf-prom-inference-total-fallbacks"
+	bifrostRequestStateKey          schemas.BifrostContextKey = "bf-prom-bifrost-request-state"
 )
+
+// processStartTime backs ai_bifrost_process_start_seconds. Package init, not plugin
+// Init, so a plugin reload does not look like a process restart.
+var processStartTime = time.Now()
 
 // overheadSlot hands the LLM hooks' labels and upstream counter to HTTPTransportPostHook.
 // The transport and handler run on separate BifrostContexts, so it travels as a shared pointer.
@@ -229,6 +235,13 @@ type PrometheusPlugin struct {
 	FallbackTransitionsTotal       *prometheus.CounterVec
 	RetryAttemptsTotal             *prometheus.CounterVec
 	FallbackResultsTotal           *prometheus.CounterVec
+
+	// Local request metrics (ai_bifrost_local_*, request duration, process start)
+	BifrostLocalRequestsTotal         *prometheus.CounterVec
+	BifrostLocalRequestTerminalsTotal *prometheus.CounterVec
+	BifrostRequestDurationSeconds     *prometheus.HistogramVec
+	BifrostLocalTTFTSeconds           *prometheus.HistogramVec
+	BifrostProcessStartSeconds        prometheus.Gauge
 	customLabels                   []string
 
 	defaultHTTPLabels    []string
@@ -814,6 +827,30 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		[]string{"route", "outcome"},
 	)
 
+	// Local request families. Labels are closed sets: route from bifrostRoute,
+	// environment from inferenceEnvironment, outcome from inferenceOutcome (plus
+	// local_refused on the local terminal counter). Buckets are B_ROUTER.
+	bifrostLocalRequestsTotal := factory.NewCounterVec(
+		prometheus.CounterOpts{Name: "ai_bifrost_local_requests_total", Help: "Logical requests with an accepted local-provider (qwen-kv-router) attempt, counted once in PreLLMHook."},
+		[]string{"route"},
+	)
+	bifrostLocalRequestTerminalsTotal := factory.NewCounterVec(
+		prometheus.CounterOpts{Name: "ai_bifrost_local_request_terminals_total", Help: "Single terminal of each request counted in ai_bifrost_local_requests_total. local_refused: the local provider refused (4xx/5xx with lpcache.local_reason) and no fallback followed."},
+		[]string{"route", "outcome"},
+	)
+	bifrostRequestDurationSeconds := factory.NewHistogramVec(
+		prometheus.HistogramOpts{Name: "ai_bifrost_request_duration_seconds", Help: "Bifrost acceptance (first PreLLMHook) to request terminal, all routes. environment is the provider of the terminal attempt.", Buckets: upstreamLatencyBuckets},
+		[]string{"route", "environment", "outcome"},
+	)
+	bifrostLocalTTFTSeconds := factory.NewHistogramVec(
+		prometheus.HistogramOpts{Name: "ai_bifrost_local_ttft_seconds", Help: "Bifrost acceptance to the first content chunk from the local provider.", Buckets: upstreamLatencyBuckets},
+		[]string{"route"},
+	)
+	bifrostProcessStartSeconds := factory.NewGauge(
+		prometheus.GaugeOpts{Name: "ai_bifrost_process_start_seconds", Help: "Unix time the Bifrost process started; a change marks a restart."},
+	)
+	bifrostProcessStartSeconds.Set(float64(processStartTime.UnixNano()) / 1e9)
+
 	plugin := &PrometheusPlugin{
 		logger:                         logger,
 		pricingManager:                 pricingManager,
@@ -863,6 +900,11 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 		FallbackTransitionsTotal:       bifrostFallbackTransitionsTotal,
 		RetryAttemptsTotal:             bifrostRetryAttemptsTotal,
 		FallbackResultsTotal:           bifrostFallbackResultsTotal,
+		BifrostLocalRequestsTotal:         bifrostLocalRequestsTotal,
+		BifrostLocalRequestTerminalsTotal: bifrostLocalRequestTerminalsTotal,
+		BifrostRequestDurationSeconds:     bifrostRequestDurationSeconds,
+		BifrostLocalTTFTSeconds:           bifrostLocalTTFTSeconds,
+		BifrostProcessStartSeconds:        bifrostProcessStartSeconds,
 		customLabels:                   filteredCustomLabels,
 		defaultHTTPLabels:              defaultHTTPLabels,
 		defaultBifrostLabels:           defaultBifrostLabels,
@@ -1132,6 +1174,10 @@ func (p *PrometheusPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.
 	p.acquireActiveRequest(ctx, req.RequestType)
 	if isInferenceRequest(req.RequestType) {
 		provider, model, fallbacks := req.GetRequestFields()
+		state := getOrCreateBifrostRequestState(ctx, bifrostRoute(req.RequestType))
+		if inferenceEnvironment(string(provider)) == "local" && state.markLocal() {
+			p.BifrostLocalRequestsTotal.WithLabelValues(state.route).Inc()
+		}
 		ctx.SetValue(inferenceTotalFallbacksKey, len(fallbacks))
 		if provider != "" && model != "" {
 			model = inferenceModel(model)
@@ -1335,6 +1381,93 @@ func inferenceOutcome(ctx *schemas.BifrostContext, bifrostErr *schemas.BifrostEr
 		return "error"
 	}
 	return "success"
+}
+
+// bifrostRoute bounds the route label of the ai_bifrost_local_* and request duration families.
+func bifrostRoute(reqType schemas.RequestType) string {
+	switch reqType {
+	case schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest:
+		return string(reqType)
+	}
+	return "other"
+}
+
+// recordBifrostRequest records local TTFT on the first local content chunk and, once per
+// request at its chain terminal, the duration and the local terminal. Synchronous, so the
+// fallback index read here is the one of this attempt. Same terminal rule as
+// ai_inference_requests_total: success, cancelled, or an error on the last attempt.
+func (p *PrometheusPlugin) recordBifrostRequest(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError, provider string, fallbackIndex int, isStreamFinal bool) {
+	state, ok := ctx.Value(bifrostRequestStateKey).(*bifrostRequestState)
+	if !ok || state == nil {
+		return
+	}
+	environment := inferenceEnvironment(provider)
+	if environment == "local" && bifrostErr == nil && hasContent(result) && state.takeFirstContent() {
+		p.BifrostLocalTTFTSeconds.WithLabelValues(state.route).Observe(time.Since(state.acceptedAt).Seconds())
+	}
+	if !isStreamFinal {
+		return
+	}
+	outcome := inferenceOutcome(ctx, bifrostErr)
+	totalFallbacks, _ := ctx.Value(inferenceTotalFallbacksKey).(int)
+	if outcome == "error" && fallbackIndex != totalFallbacks {
+		return
+	}
+	state.terminal.Do(func() {
+		p.BifrostRequestDurationSeconds.WithLabelValues(state.route, environment, outcome).Observe(time.Since(state.acceptedAt).Seconds())
+		if !state.isLocal() {
+			return
+		}
+		localOutcome := outcome
+		if outcome == "error" && environment == "local" && isLocalRefusal(bifrostErr) {
+			localOutcome = "local_refused"
+		}
+		p.BifrostLocalRequestTerminalsTotal.WithLabelValues(state.route, localOutcome).Inc()
+	})
+}
+
+// isLocalRefusal: a 4xx/5xx carrying an allowlisted lpcache.local_reason.
+func isLocalRefusal(err *schemas.BifrostError) bool {
+	if err == nil || err.StatusCode == nil || *err.StatusCode < 400 || *err.StatusCode > 599 {
+		return false
+	}
+	return providerUtils.AllowedLocalReason(err.ExtraFields.LocalReason) != "" ||
+		providerUtils.LocalReasonFromRawResponse(err.ExtraFields.RawResponse) != ""
+}
+
+func nonEmpty(s *string) bool { return s != nil && *s != "" }
+
+// hasContent reports whether a response carries generated content (text, reasoning,
+// refusal or tool calls), so role-only and usage-only stream chunks do not count as TTFT.
+func hasContent(result *schemas.BifrostResponse) bool {
+	if result == nil {
+		return false
+	}
+	var choices []schemas.BifrostResponseChoice
+	switch {
+	case result.ChatResponse != nil:
+		choices = result.ChatResponse.Choices
+	case result.TextCompletionResponse != nil:
+		choices = result.TextCompletionResponse.Choices
+	case result.ResponsesStreamResponse != nil:
+		return nonEmpty(result.ResponsesStreamResponse.Delta)
+	}
+	for _, c := range choices {
+		if d := c.ChatStreamResponseChoice; d != nil && d.Delta != nil {
+			if nonEmpty(d.Delta.Content) || nonEmpty(d.Delta.Reasoning) || nonEmpty(d.Delta.Refusal) || len(d.Delta.ToolCalls) > 0 {
+				return true
+			}
+		}
+		if m := c.ChatNonStreamResponseChoice; m != nil && m.Message != nil {
+			if m.Message.Content != nil && (nonEmpty(m.Message.Content.ContentStr) || len(m.Message.Content.ContentBlocks) > 0) {
+				return true
+			}
+		}
+		if tc := c.TextCompletionResponseChoice; tc != nil && nonEmpty(tc.Text) {
+			return true
+		}
+	}
+	return false
 }
 
 // getOrCreateFinalizationOnce retrieves or creates a sync.Once in the context
@@ -1599,6 +1732,9 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 		attemptOnce = getOrCreateAttemptFinalizationOnce(ctx, fallbackIndex)
 		outcome = inferenceOutcome(ctx, bifrostErr)
 		totalFallbacks, _ = ctx.Value(inferenceTotalFallbacksKey).(int)
+	}
+	if isInferenceRequest(requestType) {
+		p.recordBifrostRequest(ctx, result, bifrostErr, string(provider), fallbackIndex, isStreamFinal)
 	}
 
 	go func() {

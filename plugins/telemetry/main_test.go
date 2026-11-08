@@ -1503,3 +1503,326 @@ func TestInferenceTelemetryFallbackExhaustedFinalization(t *testing.T) {
 		t.Errorf("exhausted fallback error outcome = %v, want 1", got)
 	}
 }
+
+// bRouterBuckets is B_ROUTER from the frozen local-ai-observability contract.
+var bRouterBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 15, 30, 45, 60, 90, 120, 180, 300, 600, 900}
+
+func localChatRequest(reqType schemas.RequestType, provider schemas.ModelProvider, model string, fallbacks ...schemas.Fallback) *schemas.BifrostRequest {
+	return &schemas.BifrostRequest{
+		RequestType: reqType,
+		ChatRequest: &schemas.BifrostChatRequest{Provider: provider, Model: model, Fallbacks: fallbacks},
+	}
+}
+
+func chatChunk(reqType schemas.RequestType, provider schemas.ModelProvider, model string, content, role *string) *schemas.BifrostResponse {
+	resp := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{
+		Choices: []schemas.BifrostResponseChoice{{
+			ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{
+				Delta: &schemas.ChatStreamResponseChoiceDelta{Content: content, Role: role},
+			},
+		}},
+	}}
+	resp.PopulateExtraFields(reqType, provider, model, model)
+	return resp
+}
+
+// seriesWith visits every series of the named family whose labels include all of labels.
+// The client_model types are not named so the test adds no direct dependency.
+func seriesWith(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string, visit func(counter float64, histCount uint64)) {
+	t.Helper()
+	fams, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range fams {
+		if mf.GetName() != name {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			matched := 0
+			for _, lp := range m.GetLabel() {
+				if want, ok := labels[lp.GetName()]; ok && lp.GetValue() == want {
+					matched++
+				}
+			}
+			if matched == len(labels) {
+				visit(m.GetCounter().GetValue(), m.GetHistogram().GetSampleCount())
+			}
+		}
+	}
+}
+
+func counterWith(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) float64 {
+	t.Helper()
+	var sum float64
+	seriesWith(t, reg, name, labels, func(c float64, _ uint64) { sum += c })
+	return sum
+}
+
+func histCountWith(t *testing.T, reg *prometheus.Registry, name string, labels map[string]string) uint64 {
+	t.Helper()
+	var n uint64
+	seriesWith(t, reg, name, labels, func(_ float64, h uint64) { n += h })
+	return n
+}
+
+func TestBifrostLocalStreamSuccessMetrics(t *testing.T) {
+	p := newTestPlugin(t)
+	st := schemas.ChatCompletionStreamRequest
+	ctx := newHookContext(st)
+	if _, _, err := p.PreLLMHook(ctx, localChatRequest(st, "qwen-kv-router", "ai-server1-local")); err != nil {
+		t.Fatalf("PreLLMHook: %v", err)
+	}
+	role, empty, text := "assistant", "", "hi"
+	chunks := []struct {
+		resp  *schemas.BifrostResponse
+		final bool
+	}{
+		{chatChunk(st, "qwen-kv-router", "ai-server1-local", nil, &role), false},  // role only, no content
+		{chatChunk(st, "qwen-kv-router", "ai-server1-local", &empty, nil), false}, // empty content
+		{chatChunk(st, "qwen-kv-router", "ai-server1-local", &text, nil), false},  // first content chunk
+		{chatChunk(st, "qwen-kv-router", "ai-server1-local", &text, nil), false},
+		{chatChunk(st, "qwen-kv-router", "ai-server1-local", nil, nil), true},
+	}
+	for i, c := range chunks {
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, c.final)
+		if _, _, err := p.PostLLMHook(ctx, c.resp, nil); err != nil {
+			t.Fatalf("PostLLMHook chunk %d: %v", i, err)
+		}
+	}
+
+	route := map[string]string{"route": "chat_completion_stream"}
+	if got := counterWith(t, p.registry, "ai_bifrost_local_requests_total", route); got != 1 {
+		t.Errorf("local requests = %v, want 1", got)
+	}
+	if got := counterWith(t, p.registry, "ai_bifrost_local_request_terminals_total", map[string]string{"route": "chat_completion_stream", "outcome": "success"}); got != 1 {
+		t.Errorf("local terminals success = %v, want 1", got)
+	}
+	if got := counterTotal(t, p.registry, "ai_bifrost_local_request_terminals_total"); got != 1 {
+		t.Errorf("local terminals total = %v, want 1", got)
+	}
+	if got := histCountWith(t, p.registry, "ai_bifrost_local_ttft_seconds", route); got != 1 {
+		t.Errorf("local ttft count = %v, want 1", got)
+	}
+	if got := histCountWith(t, p.registry, "ai_bifrost_request_duration_seconds", map[string]string{"route": "chat_completion_stream", "environment": "local", "outcome": "success"}); got != 1 {
+		t.Errorf("duration{environment=local} count = %v, want 1", got)
+	}
+}
+
+func TestBifrostLocalRefusedWithoutFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mark func(*schemas.BifrostError)
+	}{
+		{"parsed_local_reason", func(e *schemas.BifrostError) { e.ExtraFields.LocalReason = "backend_busy" }},
+		{"raw_response_lpcache", func(e *schemas.BifrostError) {
+			e.ExtraFields.RawResponse = map[string]interface{}{"lpcache": map[string]interface{}{"local_reason": "backend_busy"}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTestPlugin(t)
+			ct := schemas.ChatCompletionRequest
+			ctx := newHookContext(ct)
+			p.PreLLMHook(ctx, localChatRequest(ct, "qwen-kv-router", "ai-server1-local"))
+			refusal := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "busy"}, StatusCode: ptrInt(503)}
+			tc.mark(refusal)
+			refusal.PopulateExtraFields(ct, "qwen-kv-router", "ai-server1-local", "ai-server1-local")
+			if _, _, err := p.PostLLMHook(ctx, nil, refusal); err != nil {
+				t.Fatalf("PostLLMHook: %v", err)
+			}
+			if got := counterWith(t, p.registry, "ai_bifrost_local_request_terminals_total", map[string]string{"route": "chat_completion", "outcome": "local_refused"}); got != 1 {
+				t.Errorf("local_refused = %v, want 1", got)
+			}
+			if got := counterTotal(t, p.registry, "ai_bifrost_local_request_terminals_total"); got != 1 {
+				t.Errorf("terminals total = %v, want 1", got)
+			}
+			if got := histCountWith(t, p.registry, "ai_bifrost_request_duration_seconds", map[string]string{"environment": "local", "outcome": "error"}); got != 1 {
+				t.Errorf("duration{local,error} = %v, want 1", got)
+			}
+			if got := histCountWith(t, p.registry, "ai_bifrost_local_ttft_seconds", nil); got != 0 {
+				t.Errorf("ttft on refusal = %v, want 0", got)
+			}
+		})
+	}
+}
+
+// A local 5xx without lpcache.local_reason is a plain error, not a refusal.
+func TestBifrostLocalErrorWithoutLocalReasonIsError(t *testing.T) {
+	p := newTestPlugin(t)
+	ct := schemas.ChatCompletionRequest
+	ctx := newHookContext(ct)
+	p.PreLLMHook(ctx, localChatRequest(ct, "qwen-kv-router", "ai-server1-local"))
+	e := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "boom"}, StatusCode: ptrInt(503)}
+	e.ExtraFields.LocalReason = "not-allowlisted"
+	e.PopulateExtraFields(ct, "qwen-kv-router", "ai-server1-local", "ai-server1-local")
+	p.PostLLMHook(ctx, nil, e)
+	if got := counterWith(t, p.registry, "ai_bifrost_local_request_terminals_total", map[string]string{"outcome": "error"}); got != 1 {
+		t.Errorf("error = %v, want 1", got)
+	}
+	if got := counterWith(t, p.registry, "ai_bifrost_local_request_terminals_total", map[string]string{"outcome": "local_refused"}); got != 0 {
+		t.Errorf("local_refused = %v, want 0", got)
+	}
+}
+
+// A local refusal followed by a successful cloud fallback ends as success, counted once.
+func TestBifrostLocalRefusalThenFallbackSuccess(t *testing.T) {
+	p := newTestPlugin(t)
+	ct := schemas.ChatCompletionRequest
+	req := localChatRequest(ct, "qwen-kv-router", "ai-server1-local", schemas.Fallback{Provider: "teamclaude-canary", Model: "claude-haiku-4-5"})
+	ctx := newHookContext(ct)
+	p.PreLLMHook(ctx, req)
+	refusal := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "busy"}, StatusCode: ptrInt(503)}
+	refusal.ExtraFields.LocalReason = "backend_busy"
+	refusal.PopulateExtraFields(ct, "qwen-kv-router", "ai-server1-local", "ai-server1-local")
+	p.PostLLMHook(ctx, nil, refusal)
+
+	ctx.SetValue(schemas.BifrostContextKeyFallbackIndex, 1)
+	p.PreLLMHook(ctx, req)
+	ok := &schemas.BifrostResponse{ChatResponse: &schemas.BifrostChatResponse{}}
+	ok.PopulateExtraFields(ct, "teamclaude-canary", "claude-haiku-4-5", "claude-haiku-4-5")
+	p.PostLLMHook(ctx, ok, nil)
+
+	if got := counterTotal(t, p.registry, "ai_bifrost_local_requests_total"); got != 1 {
+		t.Errorf("local requests = %v, want 1", got)
+	}
+	if got := counterWith(t, p.registry, "ai_bifrost_local_request_terminals_total", map[string]string{"outcome": "success"}); got != 1 {
+		t.Errorf("terminal success = %v, want 1", got)
+	}
+	if got := counterTotal(t, p.registry, "ai_bifrost_local_request_terminals_total"); got != 1 {
+		t.Errorf("terminals total = %v, want 1", got)
+	}
+	if got := histCountWith(t, p.registry, "ai_bifrost_request_duration_seconds", map[string]string{"environment": "cloud", "outcome": "success"}); got != 1 {
+		t.Errorf("duration{cloud,success} = %v, want 1", got)
+	}
+	if got := histCountWith(t, p.registry, "ai_bifrost_request_duration_seconds", nil); got != 1 {
+		t.Errorf("duration total = %v, want 1", got)
+	}
+}
+
+// Cloud-only traffic records duration but never the local families.
+func TestBifrostCloudRequestNotLocal(t *testing.T) {
+	p := newTestPlugin(t)
+	ct := schemas.ChatCompletionRequest
+	ctx := newHookContext(ct)
+	p.PreLLMHook(ctx, localChatRequest(ct, "teamclaude-canary", "claude-haiku-4-5"))
+	text := "x"
+	p.PostLLMHook(ctx, chatChunk(ct, "teamclaude-canary", "claude-haiku-4-5", &text, nil), nil)
+	if got := counterTotal(t, p.registry, "ai_bifrost_local_requests_total"); got != 0 {
+		t.Errorf("local requests = %v, want 0", got)
+	}
+	if got := counterTotal(t, p.registry, "ai_bifrost_local_request_terminals_total"); got != 0 {
+		t.Errorf("local terminals = %v, want 0", got)
+	}
+	if got := histCountWith(t, p.registry, "ai_bifrost_local_ttft_seconds", nil); got != 0 {
+		t.Errorf("ttft = %v, want 0", got)
+	}
+	if got := histCountWith(t, p.registry, "ai_bifrost_request_duration_seconds", map[string]string{"route": "chat_completion", "environment": "cloud", "outcome": "success"}); got != 1 {
+		t.Errorf("duration{cloud} = %v, want 1", got)
+	}
+}
+
+// Request types outside the two chat routes map to route="other".
+func TestBifrostLocalUnsupportedRouteIsOther(t *testing.T) {
+	p := newTestPlugin(t)
+	rt := schemas.ResponsesRequest
+	ctx := newHookContext(rt)
+	p.PreLLMHook(ctx, &schemas.BifrostRequest{RequestType: rt, ResponsesRequest: &schemas.BifrostResponsesRequest{Provider: "qwen-kv-router", Model: "ai-server1-local"}})
+	resp := &schemas.BifrostResponse{ResponsesResponse: &schemas.BifrostResponsesResponse{}}
+	resp.PopulateExtraFields(rt, "qwen-kv-router", "ai-server1-local", "ai-server1-local")
+	p.PostLLMHook(ctx, resp, nil)
+	if got := counterWith(t, p.registry, "ai_bifrost_local_requests_total", map[string]string{"route": "other"}); got != 1 {
+		t.Errorf("local requests{other} = %v, want 1", got)
+	}
+	if got := counterWith(t, p.registry, "ai_bifrost_local_request_terminals_total", map[string]string{"route": "other", "outcome": "success"}); got != 1 {
+		t.Errorf("terminals{other,success} = %v, want 1", got)
+	}
+	for _, r := range []string{"chat_completion", "chat_completion_stream"} {
+		if got := counterWith(t, p.registry, "ai_bifrost_local_requests_total", map[string]string{"route": r}); got != 0 {
+			t.Errorf("local requests{%s} = %v, want 0", r, got)
+		}
+	}
+	if got := counterTotal(t, p.registry, "ai_bifrost_local_requests_total"); got != 1 {
+		t.Errorf("local requests total = %v, want 1 (no unbounded route series)", got)
+	}
+}
+
+func TestBifrostNewFamiliesBucketsAndProcessStart(t *testing.T) {
+	p := newTestPlugin(t)
+	p.BifrostRequestDurationSeconds.WithLabelValues("chat_completion", "local", "success").Observe(1)
+	p.BifrostLocalTTFTSeconds.WithLabelValues("chat_completion").Observe(1)
+	fams, err := p.registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, mf := range fams {
+		switch name := mf.GetName(); name {
+		case "ai_bifrost_request_duration_seconds", "ai_bifrost_local_ttft_seconds":
+			seen[name] = true
+			if mf.GetType().String() != "HISTOGRAM" {
+				t.Fatalf("%s type = %s, want HISTOGRAM", name, mf.GetType())
+			}
+			var bounds []float64
+			for _, b := range mf.GetMetric()[0].GetHistogram().GetBucket() {
+				bounds = append(bounds, b.GetUpperBound())
+			}
+			if !slices.Equal(bounds, bRouterBuckets) {
+				t.Errorf("%s buckets = %v, want B_ROUTER %v", name, bounds, bRouterBuckets)
+			}
+		case "ai_bifrost_process_start_seconds":
+			seen[name] = true
+			if mf.GetType().String() != "GAUGE" || len(mf.GetMetric()) != 1 || len(mf.GetMetric()[0].GetLabel()) != 0 {
+				t.Fatalf("ai_bifrost_process_start_seconds must be one unlabelled gauge")
+			}
+			if v := mf.GetMetric()[0].GetGauge().GetValue(); v < 1.7e9 {
+				t.Errorf("process start = %v, want unix seconds", v)
+			}
+		}
+	}
+	if len(seen) != 3 {
+		t.Fatalf("families seen = %v, want duration, ttft and process start", seen)
+	}
+	if !slices.Equal(upstreamLatencyBuckets, bRouterBuckets) {
+		t.Errorf("upstreamLatencyBuckets drifted from B_ROUTER")
+	}
+}
+
+// Populates every allowed label combination and counts exposition series
+// (histogram = 21 buckets + +Inf + _sum + _count = 24) against the contract
+// budget: histograms 720 (limit 800), counters+gauges 16 (limit 20).
+func TestBifrostNewFamiliesSeriesBudget(t *testing.T) {
+	p := newTestPlugin(t)
+	for _, r := range []string{"chat_completion", "chat_completion_stream", "other"} {
+		p.BifrostLocalRequestsTotal.WithLabelValues(r).Inc()
+		for _, o := range []string{"success", "error", "cancelled", "local_refused"} {
+			p.BifrostLocalRequestTerminalsTotal.WithLabelValues(r, o).Inc()
+		}
+		for _, env := range []string{"local", "cloud", "unknown"} {
+			for _, o := range []string{"success", "error", "cancelled"} {
+				p.BifrostRequestDurationSeconds.WithLabelValues(r, env, o).Observe(1)
+			}
+		}
+		p.BifrostLocalTTFTSeconds.WithLabelValues(r).Observe(1)
+	}
+	fams, err := p.registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	var hist, other int
+	for _, mf := range fams {
+		switch mf.GetName() {
+		case "ai_bifrost_request_duration_seconds", "ai_bifrost_local_ttft_seconds":
+			for _, m := range mf.GetMetric() {
+				hist += len(m.GetHistogram().GetBucket()) + 3
+			}
+		case "ai_bifrost_local_requests_total", "ai_bifrost_local_request_terminals_total", "ai_bifrost_process_start_seconds":
+			other += len(mf.GetMetric())
+		}
+	}
+	if hist != 720 || hist > 800 {
+		t.Errorf("histogram series = %d, want 720 (limit 800)", hist)
+	}
+	if other != 16 || other > 20 {
+		t.Errorf("counter+gauge series = %d, want 16 (limit 20)", other)
+	}
+}

@@ -75,3 +75,45 @@ func TestInferenceContextStateCreationIsRaceFree(t *testing.T) {
 		}
 	}
 }
+
+// A cancelled stream ends once as cancelled even when core runs the terminal
+// post-hook more than once, including concurrently.
+func TestBifrostLocalCancelledStreamCountsOnce(t *testing.T) {
+	p := newTestPlugin(t)
+	st := schemas.ChatCompletionStreamRequest
+	ctx := newHookContext(st)
+	p.PreLLMHook(ctx, localChatRequest(st, "qwen-kv-router", "ai-server1-local"))
+	text := "a"
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, false)
+	p.PostLLMHook(ctx, chatChunk(st, "qwen-kv-router", "ai-server1-local", &text, nil), nil)
+
+	ctx.Cancel()
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "Request cancelled: client disconnected"}, StatusCode: ptrInt(499)}
+			e.PopulateExtraFields(st, "qwen-kv-router", "ai-server1-local", "ai-server1-local")
+			p.PostLLMHook(ctx, nil, e)
+		}()
+	}
+	wg.Wait()
+
+	if got := counterWith(t, p.registry, "ai_bifrost_local_request_terminals_total", map[string]string{"outcome": "cancelled"}); got != 1 {
+		t.Errorf("cancelled = %v, want 1", got)
+	}
+	if got := counterTotal(t, p.registry, "ai_bifrost_local_request_terminals_total"); got != 1 {
+		t.Errorf("terminals total = %v, want 1", got)
+	}
+	if got := histCountWith(t, p.registry, "ai_bifrost_request_duration_seconds", map[string]string{"environment": "local", "outcome": "cancelled"}); got != 1 {
+		t.Errorf("duration{local,cancelled} = %v, want 1", got)
+	}
+	if got := histCountWith(t, p.registry, "ai_bifrost_request_duration_seconds", nil); got != 1 {
+		t.Errorf("duration total = %v, want 1", got)
+	}
+	if got := histCountWith(t, p.registry, "ai_bifrost_local_ttft_seconds", nil); got != 1 {
+		t.Errorf("ttft = %v, want 1", got)
+	}
+}
