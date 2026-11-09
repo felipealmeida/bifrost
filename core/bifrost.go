@@ -122,6 +122,13 @@ func (m *ChannelMessage) abandonDelivery() bool {
 	return true
 }
 
+// abandonStreamDelivery is abandonDelivery for a streamed request, without the trace
+// deferral: nothing on the abandoned stream path would clear it. False means the worker
+// claimed delivery first and the caller must receive its value.
+func (m *ChannelMessage) abandonStreamDelivery() bool {
+	return m.handoff.CompareAndSwap(handoffOpen, handoffAbandoned)
+}
+
 // Bifrost manages providers and maintains specified open channels for concurrent processing.
 // It handles request routing, provider management, and response processing.
 type Bifrost struct {
@@ -7142,44 +7149,53 @@ func (bifrost *Bifrost) tryStreamRequest(ctx *schemas.BifrostContext, req *schem
 		}
 	}
 
-	select {
-	case stream := <-msg.ResponseStream:
-		bifrost.releaseChannelMessage(msg)
-		return stream, nil
-	case bifrostErrVal := <-msg.Err:
-		if bifrostErrVal.Error != nil {
-			bifrost.logger.Debug("error while executing stream request: %s", bifrostErrVal.Error.Message)
-		} else {
-			bifrost.logger.Debug("error while executing stream request: %+v", bifrostErrVal)
-		}
-		if msg.streamPostHooksRan {
-			bifrostErrVal.PopulateExtraFields(req.RequestType, provider, model, model)
+	done := ctx.Done()
+	for {
+		select {
+		case stream := <-msg.ResponseStream:
 			bifrost.releaseChannelMessage(msg)
+			return stream, nil
+		case bifrostErrVal := <-msg.Err:
+			if bifrostErrVal.Error != nil {
+				bifrost.logger.Debug("error while executing stream request: %s", bifrostErrVal.Error.Message)
+			} else {
+				bifrost.logger.Debug("error while executing stream request: %+v", bifrostErrVal)
+			}
+			if msg.streamPostHooksRan {
+				bifrostErrVal.PopulateExtraFields(req.RequestType, provider, model, model)
+				bifrost.releaseChannelMessage(msg)
+				return nil, &bifrostErrVal
+			}
+			// Marking final chunk
+			ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+			// On error we will complete post-hooks
+			recoveredResp, recoveredErr := pipeline.RunPostLLMHooks(ctx, nil, &bifrostErrVal, len(*bifrost.llmPlugins.Load()))
+			if recoveredErr != nil {
+				recoveredErr.PopulateExtraFields(req.RequestType, provider, model, model)
+			} else if recoveredResp != nil {
+				recoveredResp.PopulateExtraFields(req.RequestType, provider, model, model)
+			}
+			drainAndAttachPluginLogs(ctx)
+			bifrost.releaseChannelMessage(msg)
+			if recoveredErr != nil {
+				return nil, recoveredErr
+			}
+			if recoveredResp != nil {
+				return newBifrostMessageChan(recoveredResp), nil
+			}
 			return nil, &bifrostErrVal
+		case <-done:
+			if !msg.abandonStreamDelivery() {
+				// The worker claimed delivery first: its send is buffered and committed,
+				// so take it through the branches above. Disabling this case stops the
+				// loop from spinning on a done context.
+				done = nil
+				continue
+			}
+			// Abandoned: the worker now owns the value and the message and ends the
+			// stream for plugins itself. Do NOT touch or release msg here.
+			return nil, newBifrostCtxDoneError(ctx, "while waiting for stream response")
 		}
-		// Marking final chunk
-		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
-		// On error we will complete post-hooks
-		recoveredResp, recoveredErr := pipeline.RunPostLLMHooks(ctx, nil, &bifrostErrVal, len(*bifrost.llmPlugins.Load()))
-		if recoveredErr != nil {
-			recoveredErr.PopulateExtraFields(req.RequestType, provider, model, model)
-		} else if recoveredResp != nil {
-			recoveredResp.PopulateExtraFields(req.RequestType, provider, model, model)
-		}
-		drainAndAttachPluginLogs(ctx)
-		bifrost.releaseChannelMessage(msg)
-		if recoveredErr != nil {
-			return nil, recoveredErr
-		}
-		if recoveredResp != nil {
-			return newBifrostMessageChan(recoveredResp), nil
-		}
-		return nil, &bifrostErrVal
-	case <-ctx.Done():
-		// Do NOT releaseChannelMessage here — see the identical note in tryRequest.
-		// Worker still holds msg.ResponseStream/msg.Err; releasing now corrupts the
-		// next request that reuses those pooled channels.
-		return nil, newBifrostCtxDoneError(ctx, "while waiting for stream response")
 	}
 }
 
@@ -8317,14 +8333,6 @@ func applyProviderProxySignal(ctx *schemas.BifrostContext, config *schemas.Provi
 func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas.ProviderConfig, pq *ProviderQueue, waitGroup *sync.WaitGroup) {
 	defer waitGroup.Done()
 
-	// Reusable timer for the response/error/stream handoff guard below. One timer per
-	// (long-lived) worker, reset per use, instead of a fresh time.After on every request:
-	// time.After leaks a live timer for the full 5s after each request, piling ~5s worth
-	// of timers on the runtime heap under load. Reset/Stop is race-free on Go 1.23+.
-	deliveryTimer := time.NewTimer(time.Hour)
-	deliveryTimer.Stop()
-	defer deliveryTimer.Stop()
-
 	for {
 		var req *ChannelMessage
 		select {
@@ -8811,21 +8819,21 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			req.sentAt = time.Now()
 
 			if IsStreamRequestType(req.RequestType) {
-				// Streaming takes no part in the claim; its caller keeps a ctx escape
-				// and may already have released the message back to the pool, so the
-				// guarded send stays. Teardown bills via the provider goroutine.
-				deliveryTimer.Reset(5 * time.Second)
-				select {
-				case req.Err <- *bifrostError:
-					// Error sent successfully
-				case <-req.Context.Done():
-					// Client no longer listening, log and continue
-					bifrost.logger.Debug("Client context cancelled while sending error response")
-				case <-deliveryTimer.C:
-					// Timeout to prevent indefinite blocking
-					bifrost.logger.Warn("Timeout while sending error response, client may have disconnected")
+				if !req.claimDelivery() {
+					// tryStreamRequest left on ctx.Done and will never read req.Err, so
+					// this side owns the value and the message. No stream started, so
+					// nobody else ends it for plugins: do it here, unless the held-back
+					// path above already did.
+					bifrost.logger.Debug("Client context cancelled before stream error handoff")
+					if !req.streamPostHooksRan {
+						_, _ = bifrost.runStreamErrorPostHooks(req.Context, bifrostError)
+					}
+					bifrost.releaseChannelMessage(req)
+				} else {
+					// Claimed: the caller is committed to receiving and req.Err is a cap-1
+					// channel drained on acquire, so this never blocks.
+					req.Err <- *bifrostError
 				}
-				deliveryTimer.Stop()
 			} else if !req.claimDelivery() {
 				// tryRequest abandoned the handoff on ctx.Done: it will never read
 				// req.Err and does not touch the message again, so this side owns both
@@ -8854,21 +8862,17 @@ func (bifrost *Bifrost) requestWorker(provider schemas.Provider, config *schemas
 			bifrost.endCoreSpan(miscSpan)
 			req.sentAt = time.Now()
 			if IsStreamRequestType(req.RequestType) {
-				// Send stream with context awareness to prevent deadlock
-				deliveryTimer.Reset(5 * time.Second)
-				select {
-				case req.ResponseStream <- stream:
-					// Stream sent successfully
-				case <-req.Context.Done():
-					// Client no longer listening, log and continue
-					bifrost.logger.Debug("Client context cancelled while sending stream response")
+				if !req.claimDelivery() {
+					// tryStreamRequest left on ctx.Done and will never read req.ResponseStream.
+					// The provider goroutine ends the stream for plugins once drained.
+					bifrost.logger.Debug("Client context cancelled before stream handoff")
 					drainAbandonedStream(stream)
-				case <-deliveryTimer.C:
-					// Timeout to prevent indefinite blocking
-					bifrost.logger.Warn("Timeout while sending stream response, client may have disconnected")
-					drainAbandonedStream(stream)
+					bifrost.releaseChannelMessage(req)
+				} else {
+					// Claimed: the caller is committed to receiving and req.ResponseStream is
+					// a cap-1 channel drained on acquire, so this never blocks.
+					req.ResponseStream <- stream
 				}
-				deliveryTimer.Stop()
 			} else if !req.claimDelivery() {
 				// tryRequest abandoned the handoff on ctx.Done: it will never read
 				// req.Response (see the error path above for why the claim, not a
@@ -8911,15 +8915,16 @@ func (bifrost *Bifrost) runStreamErrorPostHooks(ctx *schemas.BifrostContext, bif
 // ownership rules as a terminal value. A non-streaming caller that already
 // abandoned the handoff on ctx.Done will never read req.Err, so send nothing:
 // run its terminal post-hooks and return the message to the pool instead, exactly
-// as the provider-error path does (#6972). Streaming callers take no part in the
-// claim; their send keeps the ctx.Done escape so an abandoned stream caller can
-// never wedge the worker.
+// as the provider-error path does (#6972). A streaming caller that abandoned the
+// handoff gets the same treatment, except the terminal hooks are the stream-end ones.
 func (bifrost *Bifrost) sendWorkerError(req *ChannelMessage, bifrostError schemas.BifrostError) {
 	if IsStreamRequestType(req.RequestType) {
-		select {
-		case req.Err <- bifrostError:
-		case <-req.Context.Done():
+		if !req.claimDelivery() {
+			_, _ = bifrost.runStreamErrorPostHooks(req.Context, &bifrostError)
+			bifrost.releaseChannelMessage(req)
+			return
 		}
+		req.Err <- bifrostError
 		return
 	}
 	if !req.claimDelivery() {
