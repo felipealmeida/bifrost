@@ -28,6 +28,7 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/vectorstore"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/prompts"
@@ -2136,6 +2137,20 @@ func httpRequestsTotal(t *testing.T, reg *prometheus.Registry) float64 {
 // startup, so capturing the plugin pointer there left it recording into the orphaned
 // instance and http_* series stopped appearing on /metrics after any reload. Resolving
 // per request means the live instance gets the writes.
+func TestMetricsGathererReturnsLookupErrorWhenTelemetryIsAbsent(t *testing.T) {
+	s := &BifrostHTTPServer{Config: &lib.Config{}}
+
+	if _, err := s.metricsGatherer().Gather(); err == nil {
+		t.Fatal("Gather() error = nil, want telemetry lookup error")
+	}
+
+	recorder := httptest.NewRecorder()
+	promhttp.HandlerFor(s.metricsGatherer(), promhttp.HandlerOpts{}).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recorder.Code < http.StatusInternalServerError {
+		t.Errorf("/metrics status = %d, want server error", recorder.Code)
+	}
+}
+
 func TestPrometheusHTTPMiddlewareFollowsAReloadedPlugin(t *testing.T) {
 	SetLogger(bifrost.NewNoOpLogger())
 

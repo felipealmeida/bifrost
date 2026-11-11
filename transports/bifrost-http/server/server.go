@@ -3209,13 +3209,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 		s.devPprofHandler = handlers.NewDevPprofHandler()
 		s.devPprofHandler.RegisterRoutes(s.Router, middlewares...)
 	}
-	metricsGatherer := prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
-		plugin, err := lib.FindPluginAs[*telemetry.PrometheusPlugin](s.Config, telemetry.PluginName)
-		if err != nil || plugin == nil {
-			return nil, nil
-		}
-		return plugin.GetMetricsGatherer().Gather()
-	})
+	metricsGatherer := s.metricsGatherer()
 	metricsAdapter := fasthttpadaptor.NewFastHTTPHandler(promhttp.HandlerFor(metricsGatherer, promhttp.HandlerOpts{}))
 	metricsHandler := func(ctx *fasthttp.RequestCtx) {
 		plugin, err := lib.FindPluginAs[*telemetry.PrometheusPlugin](s.Config, telemetry.PluginName)
@@ -3253,6 +3247,19 @@ func (s *BifrostHTTPServer) ObserveWarmupRoutingEmbedding(provider, model string
 }
 
 // RegisterUIRoutes registers the UI handler with the specified router
+func (s *BifrostHTTPServer) metricsGatherer() prometheus.Gatherer {
+	return prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
+		plugin, err := lib.FindPluginAs[*telemetry.PrometheusPlugin](s.Config, telemetry.PluginName)
+		if err != nil {
+			return nil, err
+		}
+		if plugin == nil {
+			return nil, fmt.Errorf("telemetry plugin is unavailable")
+		}
+		return plugin.GetMetricsGatherer().Gather()
+	})
+}
+
 func (s *BifrostHTTPServer) RegisterUIRoutes(middlewares ...schemas.BifrostHTTPMiddleware) {
 	// WARNING: This UI handler needs to be registered after all the other handlers
 	handlers.NewUIHandler(s.UIContent, s.ShellRewriter).RegisterRoutes(s.Router, middlewares...)
