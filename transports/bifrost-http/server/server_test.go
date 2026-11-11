@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2137,6 +2138,45 @@ func httpRequestsTotal(t *testing.T, reg *prometheus.Registry) float64 {
 // startup, so capturing the plugin pointer there left it recording into the orphaned
 // instance and http_* series stopped appearing on /metrics after any reload. Resolving
 // per request means the live instance gets the writes.
+func TestRegisteredMetricsRouteReturnsServerErrorWithoutTelemetry(t *testing.T) {
+	s := &BifrostHTTPServer{Config: &lib.Config{}, Router: router.New()}
+	s.registerMetricsRoute()
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetRequestURI("/metrics")
+	s.Router.Handler(ctx)
+	if got := ctx.Response.StatusCode(); got != fasthttp.StatusInternalServerError {
+		t.Errorf("/metrics status = %d, want %d", got, fasthttp.StatusInternalServerError)
+	}
+}
+
+func TestRegisteredMetricsRouteServesActiveTelemetry(t *testing.T) {
+	plugin, _ := newTelemetryPluginForTest(t)
+	cfg := &lib.Config{}
+	cfg.BasePlugins.Store(&[]schemas.BasePlugin{plugin})
+	s := &BifrostHTTPServer{Config: cfg, Router: router.New()}
+	s.registerMetricsRoute()
+
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.SetRequestURI("/metrics")
+	s.Router.Handler(ctx)
+	if got := ctx.Response.StatusCode(); got != fasthttp.StatusOK {
+		t.Fatalf("/metrics status = %d, want %d", got, fasthttp.StatusOK)
+	}
+	body := string(ctx.Response.Body())
+	for _, name := range []string{
+		"ai_bifrost_local_requests_total",
+		"ai_bifrost_local_request_terminals_total",
+		"ai_bifrost_request_duration_seconds",
+		"ai_bifrost_local_ttft_seconds",
+		"ai_bifrost_process_start_seconds",
+	} {
+		if !strings.Contains(body, "# HELP "+name) || !strings.Contains(body, "# TYPE "+name) {
+			t.Errorf("/metrics missing HELP/TYPE for %s", name)
+		}
+	}
+}
+
 func TestMetricsGathererReturnsLookupErrorWhenTelemetryIsAbsent(t *testing.T) {
 	s := &BifrostHTTPServer{Config: &lib.Config{}}
 

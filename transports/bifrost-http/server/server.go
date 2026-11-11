@@ -3209,17 +3209,7 @@ func (s *BifrostHTTPServer) RegisterAPIRoutes(ctx context.Context, callbacks Ser
 		s.devPprofHandler = handlers.NewDevPprofHandler()
 		s.devPprofHandler.RegisterRoutes(s.Router, middlewares...)
 	}
-	metricsGatherer := s.metricsGatherer()
-	metricsAdapter := fasthttpadaptor.NewFastHTTPHandler(promhttp.HandlerFor(metricsGatherer, promhttp.HandlerOpts{}))
-	metricsHandler := func(ctx *fasthttp.RequestCtx) {
-		plugin, err := lib.FindPluginAs[*telemetry.PrometheusPlugin](s.Config, telemetry.PluginName)
-		if err != nil || plugin == nil || !plugin.IsMetricsEnabled() {
-			handlers.SendError(ctx, fasthttp.StatusNotFound, "Route not found: "+string(ctx.Path()))
-			return
-		}
-		metricsAdapter(ctx)
-	}
-	s.Router.GET("/metrics", lib.ChainMiddlewares(metricsHandler, middlewares...))
+	s.registerMetricsRoute(middlewares...)
 	// 404 handler
 	s.Router.NotFound = func(ctx *fasthttp.RequestCtx) {
 		handlers.SendError(ctx, fasthttp.StatusNotFound, "Route not found: "+string(ctx.Path()))
@@ -3247,6 +3237,23 @@ func (s *BifrostHTTPServer) ObserveWarmupRoutingEmbedding(provider, model string
 }
 
 // RegisterUIRoutes registers the UI handler with the specified router
+func (s *BifrostHTTPServer) registerMetricsRoute(middlewares ...schemas.BifrostHTTPMiddleware) {
+	metricsAdapter := fasthttpadaptor.NewFastHTTPHandler(promhttp.HandlerFor(s.metricsGatherer(), promhttp.HandlerOpts{}))
+	metricsHandler := func(ctx *fasthttp.RequestCtx) {
+		plugin, err := lib.FindPluginAs[*telemetry.PrometheusPlugin](s.Config, telemetry.PluginName)
+		if err != nil || plugin == nil {
+			handlers.SendError(ctx, fasthttp.StatusInternalServerError, "Telemetry is unavailable")
+			return
+		}
+		if !plugin.IsMetricsEnabled() {
+			handlers.SendError(ctx, fasthttp.StatusNotFound, "Route not found: "+string(ctx.Path()))
+			return
+		}
+		metricsAdapter(ctx)
+	}
+	s.Router.GET("/metrics", lib.ChainMiddlewares(metricsHandler, middlewares...))
+}
+
 func (s *BifrostHTTPServer) metricsGatherer() prometheus.Gatherer {
 	return prometheus.GathererFunc(func() ([]*dto.MetricFamily, error) {
 		plugin, err := lib.FindPluginAs[*telemetry.PrometheusPlugin](s.Config, telemetry.PluginName)
