@@ -19,6 +19,7 @@ import (
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 	"github.com/maximhq/bifrost/framework/modelcatalog/datasheet"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
@@ -1748,28 +1749,44 @@ func TestBifrostLocalUnsupportedRouteIsOther(t *testing.T) {
 
 func TestBifrostNewFamiliesAreExposedAtStartup(t *testing.T) {
 	p := newTestPlugin(t)
-	fams, err := p.registry.Gather()
-	if err != nil {
-		t.Fatalf("Gather: %v", err)
+	recorder := httptest.NewRecorder()
+	promhttp.HandlerFor(p.registry, promhttp.HandlerOpts{}).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("/metrics status = %d, want %d", recorder.Code, http.StatusOK)
 	}
+	body := recorder.Body.String()
 
-	want := map[string]string{
-		"ai_bifrost_local_requests_total":          "COUNTER",
-		"ai_bifrost_local_request_terminals_total": "COUNTER",
-		"ai_bifrost_request_duration_seconds":      "HISTOGRAM",
-		"ai_bifrost_local_ttft_seconds":            "HISTOGRAM",
-		"ai_bifrost_process_start_seconds":         "GAUGE",
-	}
-	for _, mf := range fams {
-		if wantType, ok := want[mf.GetName()]; ok {
-			if got := mf.GetType().String(); got != wantType {
-				t.Errorf("%s type = %s, want %s", mf.GetName(), got, wantType)
-			}
-			delete(want, mf.GetName())
+	for _, name := range []string{
+		"ai_bifrost_local_requests_total",
+		"ai_bifrost_local_request_terminals_total",
+		"ai_bifrost_request_duration_seconds",
+		"ai_bifrost_local_ttft_seconds",
+		"ai_bifrost_process_start_seconds",
+	} {
+		if !strings.Contains(body, "# HELP "+name) || !strings.Contains(body, "# TYPE "+name) {
+			t.Errorf("startup exposition missing HELP/TYPE for %s", name)
 		}
 	}
-	if len(want) != 0 {
-		t.Errorf("startup exposition missing metric families: %v", want)
+
+	for _, want := range []string{
+		"ai_bifrost_local_requests_total{route=\"other\"} 0",
+		"ai_bifrost_local_request_terminals_total{outcome=\"success\",route=\"other\"} 0",
+		"ai_bifrost_request_duration_seconds_bucket{environment=\"unknown\",outcome=\"success\",route=\"other\",le=\"+Inf\"} 0",
+		"ai_bifrost_local_ttft_seconds_bucket{route=\"other\",le=\"+Inf\"} 0",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("startup exposition missing seeded zero series %q", want)
+		}
+	}
+
+	if got := counterTotal(t, p.registry, "ai_bifrost_local_requests_total"); got != 0 {
+		t.Errorf("startup local requests = %v, want 0", got)
+	}
+	if got := counterTotal(t, p.registry, "ai_bifrost_local_request_terminals_total"); got != 0 {
+		t.Errorf("startup local terminals = %v, want 0", got)
+	}
+	if !strings.Contains(body, "ai_bifrost_process_start_seconds ") {
+		t.Error("startup exposition missing process start sample")
 	}
 }
 
