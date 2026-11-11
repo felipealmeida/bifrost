@@ -851,6 +851,13 @@ func Init(config *Config, pricingManager *modelcatalog.ModelCatalog, logger sche
 	)
 	bifrostProcessStartSeconds.Set(float64(processStartTime.UnixNano()) / 1e9)
 
+	// Prometheus omits vector families until a child is created. Seed one closed-set
+	// zero series for each local family so a fresh, air-gapped process exposes its schema.
+	bifrostLocalRequestsTotal.WithLabelValues("other")
+	bifrostLocalRequestTerminalsTotal.WithLabelValues("other", "success")
+	bifrostRequestDurationSeconds.WithLabelValues("other", "unknown", "success")
+	bifrostLocalTTFTSeconds.WithLabelValues("other")
+
 	plugin := &PrometheusPlugin{
 		logger:                         logger,
 		pricingManager:                 pricingManager,

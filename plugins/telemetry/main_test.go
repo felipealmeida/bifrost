@@ -1746,6 +1746,33 @@ func TestBifrostLocalUnsupportedRouteIsOther(t *testing.T) {
 	}
 }
 
+func TestBifrostNewFamiliesAreExposedAtStartup(t *testing.T) {
+	p := newTestPlugin(t)
+	fams, err := p.registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+
+	want := map[string]string{
+		"ai_bifrost_local_requests_total":          "COUNTER",
+		"ai_bifrost_local_request_terminals_total": "COUNTER",
+		"ai_bifrost_request_duration_seconds":      "HISTOGRAM",
+		"ai_bifrost_local_ttft_seconds":            "HISTOGRAM",
+		"ai_bifrost_process_start_seconds":         "GAUGE",
+	}
+	for _, mf := range fams {
+		if wantType, ok := want[mf.GetName()]; ok {
+			if got := mf.GetType().String(); got != wantType {
+				t.Errorf("%s type = %s, want %s", mf.GetName(), got, wantType)
+			}
+			delete(want, mf.GetName())
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("startup exposition missing metric families: %v", want)
+	}
+}
+
 func TestBifrostNewFamiliesBucketsAndProcessStart(t *testing.T) {
 	p := newTestPlugin(t)
 	p.BifrostRequestDurationSeconds.WithLabelValues("chat_completion", "local", "success").Observe(1)
