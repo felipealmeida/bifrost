@@ -6205,6 +6205,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 
 	// Snapshot before the first attempt writes its provider's own value to the same key.
 	callerIdle := callerStreamIdleTimeout(ctx)
+	callerFirstByte := callerStreamFirstByteTimeout(ctx)
 
 	primaryResult, primaryErr := bifrost.tryRequest(ctx, req)
 	primaryHeaders, _ := ctx.Value(schemas.BifrostContextKeyProviderResponseHeaders).(map[string]string)
@@ -6248,6 +6249,7 @@ func (bifrost *Bifrost) handleRequest(ctx *schemas.BifrostContext, req *schemas.
 		ctx.SetValue(schemas.BifrostContextKeyFallbackRequestID, uuid.New().String())
 		clearCtxForFallback(ctx)
 		restoreStreamIdleTimeoutForFallback(ctx, callerIdle)
+		restoreStreamFirstByteTimeoutForFallback(ctx, callerFirstByte)
 		// Re-pin after the clear: RunPreRequestHooks, which commits a target's pin, runs once per request, not per fallback.
 		if keyID := strings.TrimSpace(fallback.KeyID); keyID != "" {
 			ctx.SetFallbackPinnedAPIKeyID(keyID)
@@ -6429,6 +6431,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 	bifrost.logger.Debug("primary provider %s with model %s and %d fallbacks", provider, model, len(fallbacks))
 
 	callerIdle := callerStreamIdleTimeout(ctx)
+	callerFirstByte := callerStreamFirstByteTimeout(ctx)
 
 	// TTFT deadline: every attempt but the last gets it, so a slow provider hands
 	// over to the next fallback while the last one always runs to an answer.
@@ -6479,6 +6482,7 @@ func (bifrost *Bifrost) handleStreamRequest(ctx *schemas.BifrostContext, req *sc
 		ctx.SetValue(schemas.BifrostContextKeyFallbackRequestID, uuid.New().String())
 		clearCtxForFallback(ctx)
 		restoreStreamIdleTimeoutForFallback(ctx, callerIdle)
+		restoreStreamFirstByteTimeoutForFallback(ctx, callerFirstByte)
 		// Re-pin after the clear: RunPreRequestHooks, which commits a target's pin, runs once per request, not per fallback.
 		if keyID := strings.TrimSpace(fallback.KeyID); keyID != "" {
 			ctx.SetFallbackPinnedAPIKeyID(keyID)
@@ -9852,6 +9856,13 @@ func (bifrost *Bifrost) handleProviderRequest(provider schemas.Provider, config 
 
 // handleProviderStreamRequest handles the stream request to the provider based on the request type
 func (bifrost *Bifrost) handleProviderStreamRequest(provider schemas.Provider, config *schemas.ProviderConfig, req *ChannelMessage, key schemas.Key, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context)) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	// Apply this provider's configured first-byte window on ctx here (not inside each
+	// provider) so every stream reader reads it from the context with no reader
+	// signature change; a caller-set value on ctx still wins (if-empty). config is nil
+	// on some dispatch paths that carry no provider config, so skip rather than panic.
+	if config != nil {
+		providerUtils.SetStreamFirstByteTimeoutIfEmpty(req.Context, config.NetworkConfig.StreamFirstByteTimeoutInSeconds)
+	}
 	switch req.RequestType {
 	case schemas.TextCompletionStreamRequest:
 		if changeType, ok := req.Context.Value(schemas.BifrostContextKeyChangeRequestType).(schemas.RequestType); ok && changeType == schemas.ChatCompletionRequest {

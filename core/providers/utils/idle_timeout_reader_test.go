@@ -1414,3 +1414,97 @@ func TestIdleTimeoutReader_FirstByteRacesFirstByteTimer(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// configurable first-byte window (network_config.stream_first_byte_timeout_in_seconds)
+// ---------------------------------------------------------------------------
+
+// GetStreamFirstByteTimeout falls back to the 13-minute default when the value
+// is absent (nil ctx or an unset key). Fails if the fallback returns 0 or a
+// configured value.
+func TestGetStreamFirstByteTimeout_DefaultWhenUnset(t *testing.T) {
+	t.Parallel()
+	if got := GetStreamFirstByteTimeout(nil); got != DefaultStreamFirstByteTimeout {
+		t.Fatalf("nil ctx: GetStreamFirstByteTimeout = %v, want default %v", got, DefaultStreamFirstByteTimeout)
+	}
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	if got := GetStreamFirstByteTimeout(ctx); got != DefaultStreamFirstByteTimeout {
+		t.Fatalf("unset ctx: GetStreamFirstByteTimeout = %v, want default %v", got, DefaultStreamFirstByteTimeout)
+	}
+}
+
+// A configured value (e.g. 2700s for a kv-router whose headers arrive only after
+// a long prefill handoff) is returned verbatim and stays distinct from the
+// 13-minute default. Fails if the configured value is ignored or collapsed.
+func TestGetStreamFirstByteTimeout_ConfiguredValue(t *testing.T) {
+	t.Parallel()
+	const configured = 2700
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	SetStreamFirstByteTimeoutIfEmpty(ctx, configured)
+	got := GetStreamFirstByteTimeout(ctx)
+	if got != time.Duration(configured)*time.Second {
+		t.Fatalf("configured: GetStreamFirstByteTimeout = %v, want %v", got, time.Duration(configured)*time.Second)
+	}
+	if got == DefaultStreamFirstByteTimeout {
+		t.Fatalf("configured value %v must not collapse to the %v default", got, DefaultStreamFirstByteTimeout)
+	}
+}
+
+// SetStreamFirstByteTimeoutIfEmpty only writes when the key is empty; a value a
+// caller or transport already put on the context wins over the provider config.
+func TestSetStreamFirstByteTimeoutIfEmpty_RespectsExistingCallerValue(t *testing.T) {
+	t.Parallel()
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	caller := 600 * time.Second
+	ctx.SetValue(schemas.BifrostContextKeyStreamFirstByteTimeout, caller)
+	SetStreamFirstByteTimeoutIfEmpty(ctx, 2700)
+	if got := GetStreamFirstByteTimeout(ctx); got != caller {
+		t.Fatalf("caller value must win: Get = %v, want %v", got, caller)
+	}
+}
+
+// A 0 or negative configured value means "use the default": Set writes nothing
+// (the key stays unset) and Get falls back to the default.
+func TestSetStreamFirstByteTimeoutIfEmpty_ZeroAndNegativeMeanDefault(t *testing.T) {
+	t.Parallel()
+	for _, secs := range []int{0, -5} {
+		ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+		SetStreamFirstByteTimeoutIfEmpty(ctx, secs)
+		if got := GetStreamFirstByteTimeout(ctx); got != DefaultStreamFirstByteTimeout {
+			t.Fatalf("configSeconds=%d: Get = %v, want default %v", secs, got, DefaultStreamFirstByteTimeout)
+		}
+		if got := ctx.Value(schemas.BifrostContextKeyStreamFirstByteTimeout); got != nil {
+			t.Fatalf("configSeconds=%d: key must stay unset, got %v", secs, got)
+		}
+	}
+}
+
+// The reader arms its first-byte timer from the configured context value, the
+// way the OpenAI streaming path builds it: NewIdleTimeoutReader(..., ctx) with
+// the value already on ctx. Fails if the reader ignores the configured window.
+func TestNewIdleTimeoutReader_UsesConfiguredFirstByteTimeoutFromContext(t *testing.T) {
+	t.Parallel()
+	const configured = 2700
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	SetStreamFirstByteTimeoutIfEmpty(ctx, configured)
+	wrapped, cleanup := NewIdleTimeoutReader(strings.NewReader(""), &readCloserSpy{}, time.Second, ctx)
+	defer cleanup()
+	if got := wrapped.(*idleTimeoutReader).firstByteTimeout; got != time.Duration(configured)*time.Second {
+		t.Fatalf("configured ctx: reader firstByteTimeout = %v, want %v", got, time.Duration(configured)*time.Second)
+	}
+	if got := wrapped.(*idleTimeoutReader).firstByteTimeout; got == DefaultStreamFirstByteTimeout {
+		t.Fatalf("reader must not fall back to the %v default when %v is configured", DefaultStreamFirstByteTimeout, configured)
+	}
+}
+
+// With no configured value the reader still arms the 13-minute default window,
+// preserving the existing behaviour for providers that do not set the field.
+func TestNewIdleTimeoutReader_UsesDefaultFirstByteTimeoutWhenUnset(t *testing.T) {
+	t.Parallel()
+	ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	wrapped, cleanup := NewIdleTimeoutReader(strings.NewReader(""), &readCloserSpy{}, time.Second, ctx)
+	defer cleanup()
+	if got := wrapped.(*idleTimeoutReader).firstByteTimeout; got != DefaultStreamFirstByteTimeout {
+		t.Fatalf("unset ctx: reader firstByteTimeout = %v, want default %v", got, DefaultStreamFirstByteTimeout)
+	}
+}

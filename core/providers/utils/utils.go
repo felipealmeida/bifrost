@@ -4076,6 +4076,31 @@ func GetStreamIdleTimeout(ctx *schemas.BifrostContext) time.Duration {
 	return DefaultStreamIdleTimeout
 }
 
+// SetStreamFirstByteTimeoutIfEmpty sets the stream first-byte timeout on the context
+// from the provider's network config, but only if no valid timeout is already present.
+// This allows upstream layers (transport, headers) to set the timeout first, with the
+// provider config acting as a fallback.
+func SetStreamFirstByteTimeoutIfEmpty(ctx *schemas.BifrostContext, configSeconds int) {
+	if existing, ok := ctx.Value(schemas.BifrostContextKeyStreamFirstByteTimeout).(time.Duration); ok && existing > 0 {
+		return // already set from upstream (transport/header), respect it
+	}
+	if configSeconds > 0 {
+		ctx.SetValue(schemas.BifrostContextKeyStreamFirstByteTimeout, time.Duration(configSeconds)*time.Second)
+	}
+}
+
+// GetStreamFirstByteTimeout reads the first-byte timeout from context, falling back to
+// DefaultStreamFirstByteTimeout if not set. The reader reads it from ctx (NewIdleTimeoutReader
+// already receives ctx), so no reader call site changes. A nil ctx (tests) reads the default.
+func GetStreamFirstByteTimeout(ctx *schemas.BifrostContext) time.Duration {
+	if ctx != nil {
+		if timeout, ok := ctx.Value(schemas.BifrostContextKeyStreamFirstByteTimeout).(time.Duration); ok && timeout > 0 {
+			return timeout
+		}
+	}
+	return DefaultStreamFirstByteTimeout
+}
+
 // streamCloserWithError is implemented by fasthttp's streaming body reader.
 // Calling CloseWithError with a non-nil error closes the underlying TCP
 // connection, interrupting any blocked Read.
@@ -4114,10 +4139,11 @@ type idleTimeoutReader struct {
 	reader     io.Reader
 	bodyStream io.Reader // closed via type assertion to io.Closer on timeout
 	timeout    time.Duration
-	// firstByteTimeout is the first-byte window. The constructor sets it to
-	// DefaultStreamFirstByteTimeout and arms the timer with it. Test-only: a
-	// test shortens it right after construction (before any Read) and Resets
-	// the timer under timerMu; production code never changes it.
+	// firstByteTimeout is the first-byte window. The constructor sets it from
+	// GetStreamFirstByteTimeout(ctx) (the configured window, or the 13-minute
+	// default) and arms the timer with it. Test-only: a test shortens it right
+	// after construction (before any Read) and Resets the timer under timerMu;
+	// production code never changes it.
 	firstByteTimeout time.Duration
 	timerMu          sync.Mutex // guards timer, stopped and the first-byte to idle switch
 	timer            *time.Timer
@@ -4138,8 +4164,9 @@ const (
 )
 
 // NewIdleTimeoutReader wraps reader with first-byte and idle detection. The
-// first useful byte must arrive within DefaultStreamFirstByteTimeout of this
-// call (upstream prefill can send zero bytes for minutes); the idle timeout
+// first useful byte must arrive within the first-byte window (GetStreamFirstByteTimeout
+// from ctx: the configured value, or the 13-minute default) of this call
+// (upstream prefill can send zero bytes for minutes); the idle timeout
 // does not apply until then. The first Read that returns useful bytes switches
 // the timer to the idle window; every later useful Read resets it to the full
 // timeout. If the first-byte window or, later, the idle window expires,
@@ -4176,7 +4203,7 @@ func NewIdleTimeoutReader(reader io.Reader, bodyStream io.Reader, timeout time.D
 		reader:           reader,
 		bodyStream:       bodyStream,
 		timeout:          timeout,
-		firstByteTimeout: DefaultStreamFirstByteTimeout,
+		firstByteTimeout: GetStreamFirstByteTimeout(ctx),
 		timerDone:        make(chan struct{}),
 	}
 	// The single timer starts in the first-byte window; the first useful Read
