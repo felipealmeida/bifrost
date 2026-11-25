@@ -1044,16 +1044,22 @@ func timedExtractResponseHeaders(ctx *schemas.BifrostContext, resp *fasthttp.Res
 // kvRouterProviderName is the only provider that receives the client session headers.
 const kvRouterProviderName schemas.ModelProvider = "qwen-kv-router"
 
-// setKVSessionHeaders copies the client's x-session-id and x-parent-session-id into
-// x-kv-session-id and x-kv-parent-session-id for the KV router. It does nothing for
-// any other provider, so session ids never leak to third-party upstreams.
+// setKVSessionHeaders maps the client's conversation identity to the KV router:
+// x-session-id wins, with OpenCode's x-session-affinity as fallback, into
+// x-kv-session-id, and x-parent-session-id into x-kv-parent-session-id. It does
+// nothing for any other provider, so session ids never leak to third-party
+// upstreams, and with neither header present a pre-set x-kv-session-id stays.
 func setKVSessionHeaders(ctx context.Context, req *fasthttp.Request, providerName schemas.ModelProvider) {
 	if providerName != kvRouterProviderName {
 		return
 	}
 	clientHeaders, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
-	if v := clientHeaders["x-session-id"]; v != "" {
-		req.Header.Set("x-kv-session-id", v)
+	sessionID := clientHeaders["x-session-id"]
+	if sessionID == "" {
+		sessionID = clientHeaders["x-session-affinity"]
+	}
+	if sessionID != "" {
+		req.Header.Set("x-kv-session-id", sessionID)
 	}
 	if v := clientHeaders["x-parent-session-id"]; v != "" {
 		req.Header.Set("x-kv-parent-session-id", v)
