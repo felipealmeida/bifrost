@@ -189,6 +189,12 @@ func TestClassifyErrorType(t *testing.T) {
 			want: ErrorTypeProviderConnectionFailed,
 		},
 		{
+			name: "a bare connection failure stays provider_connection_failed",
+			err:  bifrostErr(ProviderConnectionFailed, statusPtr(502)), requestType: ChatCompletionStreamRequest,
+			want:        ErrorTypeProviderConnectionFailed,
+			explanation: "the marker without a declaration still infers the generic connection failure",
+		},
+		{
 			name: "upstream did not answer in time",
 			err:  bifrostErr(RequestTimedOut, statusPtr(504)), requestType: ChatCompletionRequest,
 			want: ErrorTypeProviderTimeout,
@@ -324,6 +330,9 @@ func TestEveryVocabularyValueIsReachable(t *testing.T) {
 		ErrorTypePolicyRateLimited:            true,
 		ErrorTypePolicyToolBlocked:            true,
 		ErrorTypeProviderCredentialsExhausted: true,
+		// The classifier infers provider_connection_failed from this shape; the
+		// telemetry layer labels the truncation bucket by the exact signature.
+		ErrorTypeProviderStreamTruncated: true,
 	}
 	for _, v := range ErrorTypes {
 		if declarationOnly[v] || inferable[v] {
