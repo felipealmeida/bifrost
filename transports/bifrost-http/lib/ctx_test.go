@@ -960,9 +960,11 @@ func sessionIDFromContext(t *testing.T, ctx *fasthttp.RequestCtx) string {
 
 func TestConvertToBifrostContext_HarnessSessionHeaderFallback(t *testing.T) {
 	tests := []struct {
-		name    string
-		headers map[string]string
-		want    string
+		name       string
+		headers    map[string]string
+		want       string
+		wantHdrKey string // lowercased key that must exist in the request-headers map
+		wantHdrVal string
 	}{
 		{
 			name:    "claude code",
@@ -970,9 +972,18 @@ func TestConvertToBifrostContext_HarnessSessionHeaderFallback(t *testing.T) {
 			want:    "cc-1",
 		},
 		{
-			name:    "opencode session affinity",
-			headers: map[string]string{"x-session-affinity": "oc-1"},
-			want:    "oc-1",
+			name:       "opencode session affinity",
+			headers:    map[string]string{"x-session-affinity": "oc-1"},
+			want:       "oc-1",
+			wantHdrKey: "x-session-affinity",
+			wantHdrVal: "oc-1",
+		},
+		{
+			name:       "opencode session affinity, mixed case",
+			headers:    map[string]string{"X-Session-Affinity": "oc-6"},
+			want:       "oc-6",
+			wantHdrKey: "x-session-affinity",
+			wantHdrVal: "oc-6",
 		},
 		{
 			name:    "generic x-session-id",
@@ -1034,6 +1045,14 @@ func TestConvertToBifrostContext_HarnessSessionHeaderFallback(t *testing.T) {
 			}
 			if got := sessionIDFromContext(t, ctx); got != tt.want {
 				t.Fatalf("session id = %q, want %q", got, tt.want)
+			}
+			if tt.wantHdrKey != "" {
+				bifrostCtx, cancel := ConvertToBifrostContext(ctx, testHandlerStore{})
+				defer cancel()
+				hdrs, _ := bifrostCtx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
+				if got := hdrs[tt.wantHdrKey]; got != tt.wantHdrVal {
+					t.Errorf("request headers[%q] = %q, want %q (keys must be lowercased)", tt.wantHdrKey, got, tt.wantHdrVal)
+				}
 			}
 		})
 	}

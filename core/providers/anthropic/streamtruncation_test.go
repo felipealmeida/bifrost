@@ -103,6 +103,11 @@ func assertAnthropicTruncationError(t *testing.T, err *schemas.BifrostError) {
 	if err.Error == nil || err.Error.Message != schemas.ErrProviderStreamTruncated {
 		t.Errorf("expected message %q, got %+v", schemas.ErrProviderStreamTruncated, err.Error)
 	}
+	// The wire error carries no classification: extra_fields is serialized to
+	// the client, and classifying the failure is telemetry's job.
+	if err.ExtraFields.ErrorType != "" {
+		t.Errorf("ExtraFields.ErrorType = %q, want empty: the wire error must not carry a classification", err.ExtraFields.ErrorType)
+	}
 }
 
 func truncationChatRequest() *schemas.BifrostChatRequest {

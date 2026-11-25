@@ -74,6 +74,37 @@ func TestSetKVSessionHeaders(t *testing.T) {
 			preset:      map[string]string{"x-kv-session-id": "keep"},
 			wantSession: "keep",
 		},
+		{
+			name:        "falls back to x-session-affinity when x-session-id is absent",
+			provider:    "qwen-kv-router",
+			clientHdrs:  map[string]string{"x-session-affinity": "oc-1"},
+			wantSession: "oc-1",
+		},
+		{
+			name:        "x-session-id wins over x-session-affinity",
+			provider:    "qwen-kv-router",
+			clientHdrs:  map[string]string{"x-session-id": "ses_abc", "x-session-affinity": "oc-1"},
+			wantSession: "ses_abc",
+		},
+		{
+			name:        "empty x-session-affinity keeps the pre-set value",
+			provider:    "qwen-kv-router",
+			clientHdrs:  map[string]string{"x-session-affinity": ""},
+			preset:      map[string]string{"x-kv-session-id": "keep"},
+			wantSession: "keep",
+		},
+		{
+			name:         "no headers in ctx keeps the pre-set value",
+			provider:     "qwen-kv-router",
+			noHeadersCtx: true,
+			preset:       map[string]string{"x-kv-session-id": "keep"},
+			wantSession:  "keep",
+		},
+		{
+			name:       "non-kv provider never maps x-session-affinity",
+			provider:   "openai",
+			clientHdrs: map[string]string{"x-session-affinity": "oc-1"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -87,6 +118,10 @@ func TestSetKVSessionHeaders(t *testing.T) {
 			for k, v := range tc.preset {
 				req.Header.Set(k, v)
 			}
+			snapshot := make(map[string]string, len(tc.clientHdrs))
+			for k, v := range tc.clientHdrs {
+				snapshot[k] = v
+			}
 
 			setKVSessionHeaders(ctx, req, tc.provider)
 
@@ -95,6 +130,15 @@ func TestSetKVSessionHeaders(t *testing.T) {
 			}
 			if got := string(req.Header.Peek("x-kv-parent-session-id")); got != tc.wantParent {
 				t.Errorf("x-kv-parent-session-id = %q; want %q", got, tc.wantParent)
+			}
+			// The client header map belongs to the request context; the helper reads it.
+			for k, v := range snapshot {
+				if tc.clientHdrs[k] != v {
+					t.Errorf("client header %q mutated: %q -> %q", k, v, tc.clientHdrs[k])
+				}
+			}
+			if len(snapshot) != len(tc.clientHdrs) {
+				t.Errorf("client header map mutated: %d -> %d keys", len(snapshot), len(tc.clientHdrs))
 			}
 		})
 	}
@@ -112,5 +156,22 @@ func TestSetKVSessionHeadersWithBifrostContext(t *testing.T) {
 
 	if got := string(req.Header.Peek("x-kv-session-id")); got != "ses_abc" {
 		t.Errorf("x-kv-session-id = %q; want %q", got, "ses_abc")
+	}
+}
+
+// The fallback must work through the real context type too: OpenCode sends
+// x-session-affinity without an x-session-id of its own.
+func TestSetKVSessionHeadersWithBifrostContextAffinityFallback(t *testing.T) {
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
+		"x-session-affinity": "oc-1",
+	})
+	req := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(req)
+
+	setKVSessionHeaders(ctx, req, kvRouterProviderName)
+
+	if got := string(req.Header.Peek("x-kv-session-id")); got != "oc-1" {
+		t.Errorf("x-kv-session-id = %q; want %q", got, "oc-1")
 	}
 }

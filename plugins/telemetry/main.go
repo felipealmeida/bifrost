@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strconv"
@@ -1377,6 +1378,37 @@ func inferenceModel(model string) string {
 	}
 }
 
+// classifyErrorType normalizes a failed request for the error_type label.
+// A stream the upstream killed is surfaced as a retryable connection failure
+// (502, the provider_connection_failed marker, io.ErrUnexpectedEOF) so the
+// retry loop retries it; ClassifyErrorType buckets that shape as a generic
+// connection failure. Its exact producer signature is recognized here and
+// labelled provider_stream_truncated; every other error delegates to
+// ClassifyErrorType unchanged. The error is never mutated: the value only
+// exists as a bounded value on the existing error_type label.
+func classifyErrorType(err *schemas.BifrostError, requestType schemas.RequestType) schemas.ErrorType {
+	if isTruncatedStreamError(err) {
+		return schemas.ErrorTypeProviderStreamTruncated
+	}
+	return schemas.ClassifyErrorType(err, requestType)
+}
+
+// isTruncatedStreamError recognizes the exact signature SendStreamTruncatedError
+// builds: its message, the connection-failed marker, and the wrapped
+// io.ErrUnexpectedEOF.
+func isTruncatedStreamError(err *schemas.BifrostError) bool {
+	if err == nil || err.Error == nil || err.Error.Error == nil {
+		return false
+	}
+	if err.Error.Message != schemas.ErrProviderStreamTruncated {
+		return false
+	}
+	if err.Error.Type == nil || *err.Error.Type != schemas.ProviderConnectionFailed {
+		return false
+	}
+	return errors.Is(err.Error.Error, io.ErrUnexpectedEOF)
+}
+
 func inferenceOutcome(ctx *schemas.BifrostContext, bifrostErr *schemas.BifrostError) string {
 	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
 		return "cancelled"
@@ -1865,7 +1897,7 @@ func (p *PrometheusPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 			statusCode := strconv.Itoa(bifrostErr.EffectiveHTTPStatus())
 			// Same requestType that fills the `method` label, so verdict and labels
 			// cannot disagree. Never empty: bifrostErr is non-nil in this branch.
-			errorType := schemas.ClassifyErrorType(bifrostErr, requestType)
+			errorType := classifyErrorType(bifrostErr, requestType)
 
 			// Default labels, then status_code and error_type, then custom labels.
 			errorPromLabelValues := spliceLabelValues(promLabelValues, len(p.defaultBifrostLabels), statusCode, string(errorType))

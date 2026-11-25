@@ -41,6 +41,7 @@ const (
 	ErrorTypeProviderServerError          ErrorType = "provider_server_error"
 	ErrorTypeProviderTimeout              ErrorType = "provider_timeout"
 	ErrorTypeProviderConnectionFailed     ErrorType = "provider_connection_failed"
+	ErrorTypeProviderStreamTruncated      ErrorType = "provider_stream_truncated"      // upstream closed the stream before its terminal marker
 	ErrorTypeProviderCredentialsExhausted ErrorType = "provider_credentials_exhausted" // every key in the pool was dead
 
 	// bifrost: Bifrost itself failed.
@@ -80,6 +81,7 @@ var ErrorTypes = []ErrorType{
 	ErrorTypeProviderServerError,
 	ErrorTypeProviderTimeout,
 	ErrorTypeProviderConnectionFailed,
+	ErrorTypeProviderStreamTruncated,
 	ErrorTypeProviderCredentialsExhausted,
 	ErrorTypeBifrostDropped,
 	ErrorTypeBifrostInternal,
