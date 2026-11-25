@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -126,6 +127,11 @@ func assertTruncationError(t *testing.T, err *schemas.BifrostError) {
 	}
 	if err.Error != nil && (err.Error.Type == nil || *err.Error.Type != schemas.ProviderConnectionFailed) {
 		t.Errorf("expected error type %q, got %v", schemas.ProviderConnectionFailed, err.Error.Type)
+	}
+	// The wire error carries no classification: extra_fields is serialized to
+	// the client, and classifying the failure is telemetry's job.
+	if err.ExtraFields.ErrorType != "" {
+		t.Errorf("ExtraFields.ErrorType = %q, want empty: the wire error must not carry a classification", err.ExtraFields.ErrorType)
 	}
 }
 
@@ -348,6 +354,39 @@ func TestChatStreamTruncatedMidStream(t *testing.T) {
 		t.Fatalf("expected the first chunk to be the forwarded content, got %+v", chunks[0])
 	}
 	assertTruncationError(t, chunks[1].BifrostError)
+}
+
+// Pre-first-byte death makes the truncation error the client's error body. The
+// wire contract allows no classification field in it: the body keeps 502 /
+// provider_connection_failed / the truncation message and gains no error_type.
+func TestChatStreamTruncatedErrorBodyHasNoErrorType(t *testing.T) {
+	server := truncatingSSEServer(t, "")
+	defer server.Close()
+
+	provider := newStreamTestProvider(server.URL)
+	stream, bifrostErr := provider.ChatCompletionStream(newStreamTestContext(), passthroughPostHook, nil, testKey(), basicChatRequest())
+	if bifrostErr != nil {
+		t.Fatalf("stream setup failed: %v", bifrostErr)
+	}
+
+	chunks := collectChunks(t, stream)
+	if len(chunks) != 1 || chunks[0].BifrostError == nil {
+		t.Fatalf("expected exactly one error chunk, got %d: %+v", len(chunks), chunks)
+	}
+
+	// The same encoding SendBifrostError uses for the error body.
+	body, err := json.Marshal(chunks[0].BifrostError)
+	if err != nil {
+		t.Fatalf("marshaling the error body: %v", err)
+	}
+	if strings.Contains(string(body), `"error_type"`) {
+		t.Errorf("error body carries an error_type field the wire contract does not allow: %s", body)
+	}
+	for _, want := range []string{`"status_code":502`, `"type":"provider_connection_failed"`, schemas.ErrProviderStreamTruncated} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("error body must keep %s: %s", want, body)
+		}
+	}
 }
 
 // Guard against false positives: a well-formed stream must still get its
