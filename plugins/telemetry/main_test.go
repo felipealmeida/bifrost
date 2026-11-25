@@ -3,6 +3,7 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -235,6 +236,115 @@ func TestCancelledStreamRecordsBilledUsage(t *testing.T) {
 		t.Fatalf("CalculateCostForUsage = %v, want > 0 (pricing row not matched)", wantCost)
 	}
 	waitForCounter(t, p.registry, "bifrost_cost_total", wantCost)
+}
+
+// TestErrorRequestsTotalClassifiesStreamTruncation pins the error counter to the
+// normalized classification of a truncated upstream stream: the wire error stays
+// 502/provider_connection_failed and carries no classification, while the plugin
+// recognizes the producer's exact signature and the error_type label carries
+// provider_stream_truncated — a value on the existing error_type label, not a new
+// label or counter, and the error is not mutated.
+func TestErrorRequestsTotalClassifiesStreamTruncation(t *testing.T) {
+	p := newTestPlugin(t)
+
+	truncErr := &schemas.BifrostError{
+		IsBifrostError: false,
+		StatusCode:     ptrInt(502),
+		Error: &schemas.ErrorField{
+			Message: schemas.ErrProviderStreamTruncated,
+			Type:    new(schemas.ProviderConnectionFailed),
+			Error:   io.ErrUnexpectedEOF,
+		},
+	}
+	truncErr.PopulateExtraFields(schemas.ChatCompletionStreamRequest, "qwen-kv-router", "ai-server1-local", "ai-server1-local")
+
+	ctx := newHookContext(schemas.ChatCompletionStreamRequest)
+	ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+	if _, _, err := p.PostLLMHook(ctx, nil, truncErr); err != nil {
+		t.Fatalf("PostLLMHook: %v", err)
+	}
+
+	// Classifying must not touch the error: core still owns it.
+	if truncErr.ExtraFields.ErrorType != "" {
+		t.Errorf("PostLLMHook set ExtraFields.ErrorType to %q; the error must not be mutated", truncErr.ExtraFields.ErrorType)
+	}
+
+	waitForCounter(t, p.registry, "bifrost_error_requests_total", 1)
+	if got := counterTotalWithLabel(t, p.registry, "bifrost_error_requests_total", "error_type", "provider_stream_truncated"); got != 1 {
+		t.Errorf("error_type=provider_stream_truncated = %v, want 1 (the truncation signature must be recognized, not the marker inference)", got)
+	}
+	if got := counterTotalWithLabel(t, p.registry, "bifrost_error_requests_total", "status_code", "502"); got != 1 {
+		t.Errorf("status_code=502 = %v, want 1", got)
+	}
+
+	fams, err := p.registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	// The declaration must not grow the label set: the family's labels are the
+	// default dimensions plus status_code and error_type.
+	wantLabels := map[string]bool{"status_code": true, "error_type": true}
+	for _, name := range schemas.MetricSafeEnrichmentDimNames() {
+		wantLabels[name] = true
+	}
+	for _, mf := range fams {
+		if strings.Contains(mf.GetName(), "truncat") {
+			t.Errorf("metric family %q registered; the classification adds a label value, not a metric", mf.GetName())
+		}
+		if mf.GetName() != "bifrost_error_requests_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			gotLabels := map[string]bool{}
+			for _, lp := range m.GetLabel() {
+				gotLabels[lp.GetName()] = true
+			}
+			for name := range wantLabels {
+				if !gotLabels[name] {
+					t.Errorf("bifrost_error_requests_total sample missing label %q", name)
+				}
+			}
+			for name := range gotLabels {
+				if !wantLabels[name] {
+					t.Errorf("bifrost_error_requests_total carries label %q, which the declaration must not add", name)
+				}
+			}
+		}
+	}
+}
+
+// TestClassifyErrorTypeForMetric pins the telemetry-local normalization: only the
+// producer's exact truncation signature earns provider_stream_truncated; anything
+// else delegates to ClassifyErrorType unchanged.
+func TestClassifyErrorTypeForMetric(t *testing.T) {
+	mkErr := func(msg string, typ *string, wrapped error, status *int) *schemas.BifrostError {
+		return &schemas.BifrostError{
+			IsBifrostError: false,
+			StatusCode:     status,
+			Error:          &schemas.ErrorField{Message: msg, Type: typ, Error: wrapped},
+		}
+	}
+	connType := new(schemas.ProviderConnectionFailed)
+	cases := []struct {
+		name string
+		err  *schemas.BifrostError
+		want schemas.ErrorType
+	}{
+		{"exact truncation signature", mkErr(schemas.ErrProviderStreamTruncated, connType, io.ErrUnexpectedEOF, ptrInt(502)), schemas.ErrorTypeProviderStreamTruncated},
+		{"wrapped unexpected EOF still matches", mkErr(schemas.ErrProviderStreamTruncated, connType, fmt.Errorf("read tcp: %w", io.ErrUnexpectedEOF), ptrInt(502)), schemas.ErrorTypeProviderStreamTruncated},
+		{"truncation message without the connection marker", mkErr(schemas.ErrProviderStreamTruncated, nil, io.ErrUnexpectedEOF, ptrInt(502)), schemas.ErrorTypeProviderServerError},
+		{"marker and EOF without the truncation message", mkErr("connection reset", connType, io.ErrUnexpectedEOF, ptrInt(502)), schemas.ErrorTypeProviderConnectionFailed},
+		{"message and marker with a different wrapped error", mkErr(schemas.ErrProviderStreamTruncated, connType, fmt.Errorf("connection reset"), ptrInt(502)), schemas.ErrorTypeProviderConnectionFailed},
+		{"nil error", nil, ""},
+		{"non-truncation error delegates to ClassifyErrorType", mkErr("rate limit exceeded", nil, nil, ptrInt(429)), schemas.ErrorTypeProviderRateLimited},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyErrorType(tc.err, schemas.ChatCompletionStreamRequest); got != tc.want {
+				t.Errorf("classifyErrorType() = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 // TestCancelledStreamPricesResolvedModel pins billed-usage pricing to the wire model, matching
