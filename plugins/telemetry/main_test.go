@@ -1514,6 +1514,10 @@ func TestInferenceModelPreservesAllowedChatGPTLabels(t *testing.T) {
 		"bifrost-chatgpt-gpt-6-astra",
 		"bifrost-chatgpt-gpt-5.6-luna",
 		"bifrost-chatgpt-gpt-5.6-terra",
+		"bifrost-chatgpt-gpt-6.2-astra",
+		"bifrost-chatgpt-gpt-6.2-sol",
+		"bifrost-chatgpt-gpt-6.1-terra",
+		"bifrost-chatgpt-gpt-6-luna",
 	} {
 		t.Run(model, func(t *testing.T) {
 			if got := inferenceModel(model); got != model {
