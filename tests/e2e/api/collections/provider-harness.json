@@ -298482,6 +298482,253 @@
           "response": []
         }
       ]
+    },
+    {
+      "name": "297. Effort policy per rung (effort-policy) [fork]",
+      "description": "Expertise fork feature, local fixture regression, no live provider. Start runners/effort-policy-fixture.mjs, then an isolated gateway with provider_config/effort-policy.config.json and BIFROST_EFFORT_POLICY=provider_config/effort-policy.harness-policy.json, and set effortPolicyFixture=1; see tests/e2e/api/README.md, \"Effort policy per rung\". The fixture stands in for three upstreams (qwen-kv-router and teamclaude-canary fail with 500, chatgpt-xdpnet serves), records the SERIALIZED body of every attempt of the fallback chain and returns them in the served answer, so these cases assert WHAT BIFROST SENDS on each rung through the production plugin order (ingress /v1/chat/completions, governance, routing rule, effort policy PreLLMHook, converters). Red before the effort-policy change (every rung carries the client's xhigh) and green after; the gate-closed case is the invariance control that must pass on both trees.",
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.variables.get('effortPolicyFixture') !== '1') {",
+              "  pm.execution.skipRequest();",
+              "}"
+            ]
+          }
+        }
+      ],
+      "item": [
+        {
+          "name": "Chat /v1/chat/completions - effort per rung on primary and fallbacks (claude-sonnet-5-5, gpt-6.1-terra) - effort-policy",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-ait-effort-policy",
+                "value": "1"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"effort-fixture-standard\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"effort-case: chat-unary\"\n    }\n  ],\n  \"reasoning_effort\": \"xhigh\",\n  \"top_k\": 40\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Shared verdict: the serving stub returns every attempt of this case (the serialized bodies",
+                  "// Bifrost sent upstream, in order), so one response proves what each rung received.",
+                  "function effortAttempts() {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'gateway failed: ' + text).to.equal(200);",
+                  "  var content = '';",
+                  "  if (text.indexOf('data:') === 0 || text.indexOf('\\ndata:') !== -1) {",
+                  "    text.split('\\n').forEach(function (line) {",
+                  "      if (line.indexOf('data: ') !== 0 || line === 'data: [DONE]') { return; }",
+                  "      var chunk = JSON.parse(line.slice(6));",
+                  "      (chunk.choices || []).forEach(function (c) { if (c.delta && c.delta.content) { content += c.delta.content; } });",
+                  "    });",
+                  "  } else {",
+                  "    content = pm.response.json().choices[0].message.content;",
+                  "  }",
+                  "  return JSON.parse(content).effortAttempts;",
+                  "}",
+                  "var attempts = effortAttempts();",
+                  "pm.test('unary: three attempts, one per rung, in chain order', function () {",
+                  "  pm.expect(attempts.map(function (a) { return a.upstream; })).to.eql(['qwen', 'anthropic', 'chatgpt']);",
+                  "});",
+                  "pm.test('unary: primary Qwen received reasoning_effort low (client xhigh ignored)', function () {",
+                  "  pm.expect(attempts[0].body.model).to.equal('ai-server1-local');",
+                  "  pm.expect(attempts[0].body.reasoning_effort).to.equal('low');",
+                  "});",
+                  "pm.test('unary: fallback Sonnet 5.5 received adaptive thinking and output_config.effort high', function () {",
+                  "  pm.expect(attempts[1].body.thinking && attempts[1].body.thinking.type).to.equal('adaptive');",
+                  "  pm.expect(attempts[1].body.output_config && attempts[1].body.output_config.effort).to.equal('high');",
+                  "  pm.expect(attempts[1].body.top_k, 'adaptive-only model: top_k stripped on this rung').to.equal(undefined);",
+                  "});",
+                  "pm.test('unary: fallback Terra received reasoning_effort medium and the caller top_k', function () {",
+                  "  pm.expect(attempts[2].body.model).to.equal('bifrost-chatgpt-gpt-6.1-terra');",
+                  "  pm.expect(attempts[2].body.reasoning_effort).to.equal('medium');",
+                  "  pm.expect(attempts[2].body.top_k, 'ExtraParams survive the Anthropic attempt').to.equal(40);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Chat /v1/chat/completions stream - effort per rung on primary and fallbacks (claude-sonnet-5-5, gpt-6.1-terra) - effort-policy",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "x-ait-effort-policy",
+                "value": "1"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"effort-fixture-standard\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"effort-case: chat-stream\"\n    }\n  ],\n  \"reasoning_effort\": \"xhigh\",\n  \"top_k\": 40,\n  \"stream\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Shared verdict: the serving stub returns every attempt of this case (the serialized bodies",
+                  "// Bifrost sent upstream, in order), so one response proves what each rung received.",
+                  "function effortAttempts() {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'gateway failed: ' + text).to.equal(200);",
+                  "  var content = '';",
+                  "  if (text.indexOf('data:') === 0 || text.indexOf('\\ndata:') !== -1) {",
+                  "    text.split('\\n').forEach(function (line) {",
+                  "      if (line.indexOf('data: ') !== 0 || line === 'data: [DONE]') { return; }",
+                  "      var chunk = JSON.parse(line.slice(6));",
+                  "      (chunk.choices || []).forEach(function (c) { if (c.delta && c.delta.content) { content += c.delta.content; } });",
+                  "    });",
+                  "  } else {",
+                  "    content = pm.response.json().choices[0].message.content;",
+                  "  }",
+                  "  return JSON.parse(content).effortAttempts;",
+                  "}",
+                  "var attempts = effortAttempts();",
+                  "pm.test('stream: three attempts, one per rung, in chain order', function () {",
+                  "  pm.expect(attempts.map(function (a) { return a.upstream; })).to.eql(['qwen', 'anthropic', 'chatgpt']);",
+                  "});",
+                  "pm.test('stream: primary Qwen received reasoning_effort low (client xhigh ignored)', function () {",
+                  "  pm.expect(attempts[0].body.model).to.equal('ai-server1-local');",
+                  "  pm.expect(attempts[0].body.reasoning_effort).to.equal('low');",
+                  "});",
+                  "pm.test('stream: fallback Sonnet 5.5 received adaptive thinking and output_config.effort high', function () {",
+                  "  pm.expect(attempts[1].body.thinking && attempts[1].body.thinking.type).to.equal('adaptive');",
+                  "  pm.expect(attempts[1].body.output_config && attempts[1].body.output_config.effort).to.equal('high');",
+                  "  pm.expect(attempts[1].body.top_k, 'adaptive-only model: top_k stripped on this rung').to.equal(undefined);",
+                  "});",
+                  "pm.test('stream: fallback Terra received reasoning_effort medium and the caller top_k', function () {",
+                  "  pm.expect(attempts[2].body.model).to.equal('bifrost-chatgpt-gpt-6.1-terra');",
+                  "  pm.expect(attempts[2].body.reasoning_effort).to.equal('medium');",
+                  "  pm.expect(attempts[2].body.top_k, 'ExtraParams survive the Anthropic attempt').to.equal(40);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Chat /v1/chat/completions - gate header absent leaves every rung unchanged (claude-sonnet-5-5, gpt-6.1-terra) - effort-policy",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"model\": \"effort-fixture-standard\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"effort-case: chat-gate-closed\"\n    }\n  ],\n  \"reasoning_effort\": \"xhigh\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/v1/chat/completions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "chat",
+                "completions"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Shared verdict: the serving stub returns every attempt of this case (the serialized bodies",
+                  "// Bifrost sent upstream, in order), so one response proves what each rung received.",
+                  "function effortAttempts() {",
+                  "  var text = pm.response.text();",
+                  "  pm.expect(pm.response.code, 'gateway failed: ' + text).to.equal(200);",
+                  "  var content = '';",
+                  "  if (text.indexOf('data:') === 0 || text.indexOf('\\ndata:') !== -1) {",
+                  "    text.split('\\n').forEach(function (line) {",
+                  "      if (line.indexOf('data: ') !== 0 || line === 'data: [DONE]') { return; }",
+                  "      var chunk = JSON.parse(line.slice(6));",
+                  "      (chunk.choices || []).forEach(function (c) { if (c.delta && c.delta.content) { content += c.delta.content; } });",
+                  "    });",
+                  "  } else {",
+                  "    content = pm.response.json().choices[0].message.content;",
+                  "  }",
+                  "  return JSON.parse(content).effortAttempts;",
+                  "}",
+                  "var attempts = effortAttempts();",
+                  "pm.test('gate closed: every rung received the client effort unchanged', function () {",
+                  "  pm.expect(attempts.map(function (a) { return a.upstream; })).to.eql(['qwen', 'anthropic', 'chatgpt']);",
+                  "  pm.expect(attempts[0].body.reasoning_effort).to.equal('xhigh');",
+                  "  pm.expect(attempts[2].body.reasoning_effort).to.equal('xhigh');",
+                  "  pm.expect(attempts[1].body.output_config && attempts[1].body.output_config.effort).to.equal('xhigh');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }
