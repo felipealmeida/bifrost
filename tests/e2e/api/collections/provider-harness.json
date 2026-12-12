@@ -298516,7 +298516,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"effort-fixture-standard\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"effort-case: chat-unary\"\n    }\n  ],\n  \"reasoning_effort\": \"xhigh\",\n  \"top_k\": 40\n}",
+              "raw": "{\n  \"model\": \"effort-fixture-standard\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"effort-case: chat-unary-{{$guid}}\"\n    }\n  ],\n  \"reasoning_effort\": \"xhigh\",\n  \"top_k\": 40\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -298597,7 +298597,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"effort-fixture-standard\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"effort-case: chat-stream\"\n    }\n  ],\n  \"reasoning_effort\": \"xhigh\",\n  \"top_k\": 40,\n  \"stream\": true\n}",
+              "raw": "{\n  \"model\": \"effort-fixture-standard\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"effort-case: chat-stream-{{$guid}}\"\n    }\n  ],\n  \"reasoning_effort\": \"xhigh\",\n  \"top_k\": 40,\n  \"stream\": true\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -298674,7 +298674,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"model\": \"effort-fixture-standard\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"effort-case: chat-gate-closed\"\n    }\n  ],\n  \"reasoning_effort\": \"xhigh\"\n}",
+              "raw": "{\n  \"model\": \"effort-fixture-standard\",\n  \"max_tokens\": 64,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"effort-case: chat-gate-closed-{{$guid}}\"\n    }\n  ],\n  \"reasoning_effort\": \"xhigh\"\n}",
               "options": {
                 "raw": {
                   "language": "json"

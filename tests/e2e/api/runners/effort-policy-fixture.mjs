@@ -10,7 +10,9 @@
 //   /anthropic/v1/messages          teamclaude-canary stand-in (Anthropic Messages). Always 500.
 //   /chatgpt/v1/chat/completions    chatgpt-xdpnet stand-in (OpenAI chat). Answers 200.
 //
-// Every request is recorded with the case marker of its user message ("effort-case: <key>"):
+// Every request is recorded with the case marker of its user message ("effort-case: <key>").
+// The harness cases put a fresh id in the marker on every send ("effort-case: chat-unary-<guid>"),
+// so a second run of the folder never mixes its attempts with the first run's:
 //   GET /__effort/attempts?case=<key>   {"case": ..., "attempts": [{"upstream", "body"}, ...]}
 //   GET /__effort/health                {"ok": true, "fixture": "effort-policy"}
 //
@@ -31,7 +33,7 @@ const attempts = new Map();
 
 function caseKeyFromBody(body) {
 	const text = JSON.stringify(body?.messages ?? body?.input ?? "");
-	const m = /effort-case: ([a-z0-9-]+)/.exec(text);
+	const m = /effort-case: ([A-Za-z0-9-]+)/.exec(text);
 	return m ? m[1] : "";
 }
 
