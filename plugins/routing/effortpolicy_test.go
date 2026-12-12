@@ -880,24 +880,48 @@ func TestEffortPolicyOpenAIResponsesRequestShape(t *testing.T) {
 	}
 }
 
-// TestEffortPolicyLiteLLMChatGPTTable documents what each GPT rung finally receives after LiteLLM
-// (ai-terminal-config litellm/chatgpt_instructions.py translate_effort, read offline, no call):
-// CODEX_EFFORT maps minimal->low and keeps low..max; "none" is kept only for models not in
-// NO_NONE_EFFORT (astra, sol 6.2), which get no effort at all (model default). The table mirrors
-// that logic so a policy author sees the end result; it is a copy, not an import.
+// TestEffortPolicyGPTFirstHop pins hop 1 (what Bifrost sends to LiteLLM) for every deployed ChatGPT
+// alias, on Chat. core/providers/openai/utils.go defaultCanDisableReasoning returns true only for
+// names CONTAINING "gpt-6-sol" or "gpt-6-luna"; "bifrost-chatgpt-gpt-6.2-sol" does not contain
+// "gpt-6-sol" (the ".2" sits between), so without a catalog override Terra, Astra 6.2 AND Sol 6.2
+// turn "none" into "low"; only Luna keeps "none". "off" is not a level core normalizes, so it passes.
+func TestEffortPolicyGPTFirstHop(t *testing.T) {
+	for _, tc := range []struct{ model, effort, want string }{
+		{"bifrost-chatgpt-gpt-6.1-terra", "none", "low"},
+		{"bifrost-chatgpt-gpt-6.2-astra", "none", "low"},
+		{"bifrost-chatgpt-gpt-6.2-sol", "none", "low"},
+		{"bifrost-chatgpt-gpt-6-luna", "none", "none"},
+		{"bifrost-chatgpt-gpt-6-luna-none", "none", "none"},
+		{"bifrost-chatgpt-gpt-6.1-terra", "off", "off"},
+		{"bifrost-chatgpt-gpt-6.1-terra-low", "low", "low"},
+		{"bifrost-chatgpt-gpt-6.2-sol", "max", "max"},
+	} {
+		t.Run(tc.model+" "+tc.effort, func(t *testing.T) {
+			plugin := newEffortTestPlugin(t, `{"version": 1, "enabled": true, "virtual_models": {"g": {"rungs": [{"model": "`+tc.model+`", "effort": "`+tc.effort+`"}]}}}`)
+			ctx := effortCtx("g", false)
+			body := openAIChatWire(t, ctx, hook(t, plugin, ctx, chatReq("chatgpt-xdpnet", tc.model, nil)).ChatRequest)
+			assert.Equal(t, tc.want, jsonStr(body, "reasoning_effort"), "%s", body)
+		})
+	}
+}
+
+// TestEffortPolicyLiteLLMChatGPTTable documents hop 2: what LiteLLM sends to ChatGPT for the value
+// Bifrost sent (ai-terminal-config litellm/chatgpt_instructions.py translate_effort, commit 786b2b8).
+// This is a COPY of that translator's logic, not an import (the file is Python in another repo).
+// The same table was produced by running the real module offline with litellm stubbed; the result
+// is recorded in docs/effort-policy.md. If the Python file changes, this copy goes stale silently.
 func TestEffortPolicyLiteLLMChatGPTTable(t *testing.T) {
 	codex := map[string]string{"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
 	noNone := []string{"gpt-6.2-astra", "gpt-6.2-sol"}
 	litellm := func(upstreamModel, effort string) string {
 		out, ok := codex[effort]
 		if effort == "none" {
-			ok = true
-			out = "none"
 			for _, m := range noNone {
 				if strings.Contains(upstreamModel, m) {
 					return "<model default>"
 				}
 			}
+			return "none"
 		}
 		if !ok {
 			return "<model default>"
@@ -912,6 +936,7 @@ func TestEffortPolicyLiteLLMChatGPTTable(t *testing.T) {
 		{"chatgpt/gpt-6.2-sol", "minimal", "low"},
 		{"chatgpt/gpt-6.2-astra", "max", "max"},
 		{"chatgpt/gpt-6.1-terra", "off", "<model default>"},
+		{"chatgpt/gpt-6.1-terra", "low", "low"},
 	}
 	for _, row := range table {
 		assert.Equal(t, row.want, litellm(row.upstream, row.effort), "%s %s", row.upstream, row.effort)
