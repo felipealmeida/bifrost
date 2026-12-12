@@ -123,6 +123,12 @@ type EffortRung struct {
 
 // ParseEffortPolicy decodes and validates a policy. Any bad entry rejects the whole policy.
 func ParseEffortPolicy(data []byte) (*EffortPolicy, error) {
+	// encoding/json keeps the LAST of duplicate members and matches field names
+	// case-insensitively, so a bad value followed by a good one (or "gate_header" next to
+	// "Gate_Header") would pass validation. Duplicates are rejected before struct decoding.
+	if err := rejectDuplicateMembers(data); err != nil {
+		return nil, fmt.Errorf("decode: %w", err)
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var policy EffortPolicy
@@ -244,6 +250,54 @@ func (vm *EffortVirtualModel) validateRung(rung *EffortRung) error {
 		}
 	}
 	return nil
+}
+
+// rejectDuplicateMembers walks the whole document and fails on an object with two members whose
+// names are equal or equal under case folding (the way encoding/json matches struct fields). It
+// applies to every object, map-valued ones included (virtual_models, levels, provider_aliases),
+// so "heavy" and "Heavy" cannot both be policies either.
+func rejectDuplicateMembers(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return walkJSONValue(dec, "$")
+}
+
+func walkJSONValue(dec *json.Decoder, path string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]string{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, _ := keyTok.(string)
+			folded := strings.ToLower(key)
+			if prev, dup := seen[folded]; dup {
+				return fmt.Errorf("duplicate member %q (and %q) in %s", key, prev, path)
+			}
+			seen[folded] = key
+			if err := walkJSONValue(dec, path+"."+key); err != nil {
+				return err
+			}
+		}
+	case '[':
+		for i := 0; dec.More(); i++ {
+			if err := walkJSONValue(dec, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = dec.Token() // closing delimiter
+	return err
 }
 
 // presentField records whether a JSON field was present at all, and its raw value. A plain
@@ -412,7 +466,11 @@ func (p *RoutingPlugin) applyEffortPolicy(ctx *schemas.BifrostContext, req *sche
 	out := p.applyEffortPolicyToAttempt(ctx, req)
 	if ctx != nil {
 		// Per attempt, true or false: core reuses the context across the fallback chain, so the
-		// previous attempt's value must never survive into this one. Read by the Anthropic egress
+		// previous attempt's value must never survive into this one. OWNERSHIP: this assumes one
+		// BifrostContext per request, attempts in sequence (the HTTP gateway). Two requests that
+		// share one context concurrently (Go SDK calls with a nil context reuse bifrost.ctx,
+		// core/bifrost.go ResponsesRequest) could read each other's value; the policy is not
+		// supported there. Read by the Anthropic egress
 		// (core/providers/anthropic/responses.go reasoningPolicyOverride), which otherwise restores
 		// the caller's native thinking / effort from the Anthropic Messages ingress over ours.
 		ctx.SetValue(schemas.BifrostContextKeyReasoningPolicyOverride, out != req)
@@ -500,15 +558,19 @@ func policyExtraParams(extra map[string]any) map[string]any {
 		delete(out, key)
 	}
 	if raw, ok := out["output_config"]; ok {
-		if oc, ok := jsonObjectOf(raw); ok {
+		if oc, ok := jsonObjectOf(raw); ok && len(oc) > 0 {
 			delete(oc, "effort")
 			if len(oc) == 0 {
 				delete(out, "output_config")
 			} else {
 				out["output_config"] = oc
 			}
+		} else {
+			// null, a typed nil, a scalar or a string that is not exactly one JSON object: the
+			// final passthrough merge would REPLACE the whole generated output_config with it,
+			// erasing the policy effort (and an output format). Dropped from the attempt copy.
+			delete(out, "output_config")
 		}
-		// A value that is not a JSON object cannot carry "effort"; it is left as it is.
 	}
 	return out
 }
@@ -523,7 +585,7 @@ func jsonObjectOf(v any) (map[string]any, bool) {
 	case nil:
 		return nil, false
 	case map[string]any:
-		return t, true
+		return t, t != nil
 	case map[string]string:
 		out := make(map[string]any, len(t))
 		for k, val := range t {
@@ -551,6 +613,9 @@ func jsonObjectOf(v any) (map[string]any, bool) {
 	var out map[string]any
 	if err := dec.Decode(&out); err != nil || out == nil {
 		return nil, false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, false // trailing data: not one JSON object
 	}
 	return out, true
 }
@@ -597,6 +662,50 @@ func deepCopyJSONValue(v any) any {
 // cloneWithEffort copies the request, its inner request, Params, Reasoning and ExtraParams, and
 // writes the effort into the copy. The incoming objects are never modified: core shares them
 // across attempts. "omit" removes the whole reasoning object from the copy.
+// keepThinkingType reports whether the caller's thinking type survives on this attempt. Only
+// "between_tools" exists today. It is kept for a positive effort without a fixed budget on a model
+// that accepts it (Sonnet 5.5 by name); everywhere else it is cleared, so Opus takes its adaptive
+// path and Haiku derives a budget from the effort instead of falling back to disabled thinking.
+// none/off clear it too (the policy turns reasoning off), and so does a fixed budget, which the
+// Anthropic converters would otherwise discard in favour of the type.
+func keepThinkingType(thinkingType *string, native string, budget *int, model string) bool {
+	return thinkingType != nil && *thinkingType == "between_tools" && budget == nil &&
+		!disablesReasoning(native) && anthropic.DefaultSupportsBetweenToolsThinking(model)
+}
+
+// policyInput copies a Responses input when a system/developer item carries a per-message
+// output_config.effort (Anthropic mid-conversation override), which the Anthropic egress emits as a
+// per-turn effort that would override the policy on this rung. Text-bearing items keep their text
+// without the override; effort-only items are dropped. The caller's history is never modified: a
+// new slice is returned, items are copied by value, and the input is returned as is when nothing
+// needs to change.
+func policyInput(input []schemas.ResponsesMessage) []schemas.ResponsesMessage {
+	changed := false
+	for i := range input {
+		if input[i].OutputConfig != nil {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return input
+	}
+	out := make([]schemas.ResponsesMessage, 0, len(input))
+	for i := range input {
+		item := input[i]
+		if item.OutputConfig == nil {
+			out = append(out, item)
+			continue
+		}
+		if item.IsEffortOnlySystemItem() {
+			continue
+		}
+		item.OutputConfig = nil
+		out = append(out, item)
+	}
+	return out
+}
+
 func cloneWithEffort(req *schemas.BifrostRequest, native string, budget *int) *schemas.BifrostRequest {
 	out := *req
 	omit := native == effortOmit
@@ -615,9 +724,7 @@ func cloneWithEffort(req *schemas.BifrostRequest, native string, budget *int) *s
 				reasoning = *params.Reasoning
 			}
 			reasoning.Effort, reasoning.MaxTokens = schemas.Ptr(native), copyIntPtr(budget)
-			if budget != nil {
-				// A client thinking type ("between_tools") is checked before the budget by the
-				// Anthropic converters and would discard the policy's fixed budget.
+			if !keepThinkingType(reasoning.Type, native, budget, chat.Model) {
 				reasoning.Type = nil
 			}
 			params.Reasoning = &reasoning
@@ -632,6 +739,7 @@ func cloneWithEffort(req *schemas.BifrostRequest, native string, budget *int) *s
 			params = *responses.Params
 		}
 		params.ExtraParams = policyExtraParams(params.ExtraParams)
+		responses.Input = policyInput(responses.Input)
 		if omit {
 			params.Reasoning = nil
 		} else {
@@ -640,7 +748,7 @@ func cloneWithEffort(req *schemas.BifrostRequest, native string, budget *int) *s
 				reasoning = *params.Reasoning
 			}
 			reasoning.Effort, reasoning.MaxTokens = schemas.Ptr(native), copyIntPtr(budget)
-			if budget != nil {
+			if !keepThinkingType(reasoning.Type, native, budget, responses.Model) {
 				reasoning.Type = nil
 			}
 			params.Reasoning = &reasoning

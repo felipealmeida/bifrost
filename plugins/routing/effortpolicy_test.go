@@ -216,6 +216,21 @@ func TestParseEffortPolicyRejects(t *testing.T) {
 		assert.Error(t, err, name)
 	}
 
+	for name, dup := range map[string]string{
+		"bad gate then good gate": `{"version": 1, "enabled": true, "gate_header": "x y", "gate_header": "x-ait", "virtual_models": {}}`,
+		"case-folded gate":        `{"version": 1, "enabled": true, "Gate_Header": null, "gate_header": "x-ait", "virtual_models": {}}`,
+		"rungs overwrite skip":    `{"version": 1, "virtual_models": {"a": {"rungs": [{"model": "m", "skip": true}], "rungs": [{"model": "m"}]}}}`,
+		"duplicate virtual model": `{"version": 1, "virtual_models": {"a": {"rungs": []}, "A": {"rungs": []}}}`,
+		"duplicate in rung":       vm(`{"model": "m", "effort": "hgh", "effort": "low"}`),
+		"duplicate levels key":    vm(`{"model": "m", "levels": {"high": "low", "high": "medium"}}`),
+		"duplicate top level":     `{"version": 1, "version": 1, "virtual_models": {}}`,
+	} {
+		_, err := ParseEffortPolicy([]byte(dup))
+		if assert.Error(t, err, name) {
+			assert.Contains(t, err.Error(), "duplicate member", name)
+		}
+	}
+
 	_, err := ParseEffortPolicy([]byte(vm(`{"model": "m", "skip": true}`)))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not supported", "skip is rejected with a clear message")
@@ -508,11 +523,15 @@ func TestEffortPolicyOutputConfigEffortEveryShape(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			caller := chatReq("anthropic", "claude-sonnet-5-5", schemas.Ptr("low"))
 			caller.ChatRequest.Params.ExtraParams = map[string]any{"output_config": shape}
+			before, err := json.Marshal(caller.ChatRequest.Params.ExtraParams)
+			require.NoError(t, err)
 			ctx := effortCtx("standard", true)
 			body := anthropicChatWire(t, ctx, hook(t, plugin, ctx, caller).ChatRequest)
 			assert.Equal(t, "high", jsonStr(body, "output_config.effort"), "the policy effort wins: %s", body)
 			assert.EqualValues(t, 20000, jsonNum(body, "output_config.task_budget.total"), "sibling kept: %s", body)
-			assert.Equal(t, shape, caller.ChatRequest.Params.ExtraParams["output_config"], "the caller's value is not modified")
+			after, err := json.Marshal(caller.ChatRequest.Params.ExtraParams)
+			require.NoError(t, err)
+			assert.JSONEq(t, string(before), string(after), "the caller's ExtraParams are not modified by the hook or the conversion")
 		})
 	}
 	// map[string]string (only string members): the effort is stripped, the sibling kept.
@@ -525,14 +544,164 @@ func TestEffortPolicyOutputConfigEffortEveryShape(t *testing.T) {
 		assert.Equal(t, "low", jsonStr(body, "output_config.verbosity"), "%s", body)
 		assert.Equal(t, "medium", jsonStr(body, "reasoning_effort"), "%s", body)
 	})
-	// A value that is not a JSON object cannot carry an effort and is passed on unchanged.
-	assert.Nil(t, policyExtraParams(map[string]any{"output_config": 7})["missing"])
-	assert.Equal(t, 7, policyExtraParams(map[string]any{"output_config": 7})["output_config"])
+	// A value that is not a JSON object is dropped (review-3 B1; see TestEffortPolicyNonObjectOutputConfigDropped).
+	assert.NotContains(t, policyExtraParams(map[string]any{"output_config": 7}), "output_config")
 }
 
 // TestEffortPolicyBudgetBeatsClientThinkingType is review-2 R4: a client thinking type
 // "between_tools" is checked before the budget by the Anthropic converters, so the policy clears
 // it when it imposes a fixed budget. Asserted on the Chat and Responses wires.
+// TestEffortPolicyNonObjectOutputConfigDropped is review-3 B1: with passthrough on, the final merge
+// REPLACES the generated output_config with a caller value that is not an object, erasing the
+// policy effort. Such values are dropped from the attempt copy.
+func TestEffortPolicyNonObjectOutputConfigDropped(t *testing.T) {
+	type outputConfig struct {
+		Effort string `json:"effort"`
+	}
+	var typedNil *outputConfig
+	plugin := newEffortTestPlugin(t, testEffortPolicyJSON)
+	for name, value := range map[string]any{
+		"null":                        nil,
+		"typed nil pointer":           typedNil,
+		"typed nil map":               map[string]any(nil),
+		"number":                      7,
+		"bool":                        true,
+		"plain string":                "max",
+		"json scalar string":          `"max"`,
+		"raw object with trailing":    json.RawMessage(`{"effort":"max"} junk`),
+		"string object with trailing": `{"effort":"max"}{"effort":"max"}`,
+		"bytes array":                 []byte(`["max"]`),
+		"empty object":                map[string]any{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			caller := chatReq("anthropic", "claude-sonnet-5-5", nil)
+			caller.ChatRequest.Params.ExtraParams = map[string]any{"output_config": value, "keep": 1}
+			ctx := effortCtx("standard", true)
+			out := hook(t, plugin, ctx, caller)
+			assert.NotContains(t, out.ChatRequest.Params.ExtraParams, "output_config")
+			body := anthropicChatWire(t, ctx, out.ChatRequest)
+			assert.Equal(t, "high", jsonStr(body, "output_config.effort"), "the policy effort survives the merge: %s", body)
+			assert.EqualValues(t, 1, jsonNum(body, "keep"), "%s", body)
+			assert.Contains(t, caller.ChatRequest.Params.ExtraParams, "output_config", "caller unchanged")
+		})
+	}
+	// An object with a format sibling keeps the format next to the policy effort on the wire.
+	caller := chatReq("anthropic", "claude-sonnet-5-5", nil)
+	caller.ChatRequest.Params.ExtraParams = map[string]any{"output_config": json.RawMessage(`{"effort":"max","task_budget":{"type":"tokens","total":20000}}`)}
+	ctx := effortCtx("standard", true)
+	body := anthropicChatWire(t, ctx, hook(t, plugin, ctx, caller).ChatRequest)
+	assert.Equal(t, "high", jsonStr(body, "output_config.effort"), "%s", body)
+	assert.EqualValues(t, 20000, jsonNum(body, "output_config.task_budget.total"), "%s", body)
+}
+
+// TestEffortPolicyThinkingTypePerModel is review-3 B3: the caller's "between_tools" is kept only
+// for a positive effort without a fixed budget on a model that accepts it (Sonnet 5.5). On Opus it
+// is cleared so the adaptive path applies; on Haiku it is cleared so a budget is derived from the
+// effort (instead of disabled thinking and no effort); none clears it everywhere.
+func TestEffortPolicyThinkingTypePerModel(t *testing.T) {
+	policy := `{"version": 1, "enabled": true, "virtual_models": {
+	  "pos":  {"rungs": [{"model": "claude-opus-5-5", "effort": "low"}, {"model": "claude-sonnet-5-5", "effort": "low"}, {"model": "claude-haiku-4-5", "effort": "medium"}]},
+	  "none": {"rungs": [{"model": "claude-sonnet-5-5", "effort": "none"}, {"model": "claude-haiku-4-5", "effort": "none"}]}}}`
+	plugin := newEffortTestPlugin(t, policy)
+	type want struct {
+		thinking, effort string
+		budget           float64
+	}
+	cases := []struct {
+		virtual, model string
+		want           want
+	}{
+		{"pos", "claude-opus-5-5", want{"adaptive", "low", 0}},
+		{"pos", "claude-sonnet-5-5", want{"between_tools", "low", 0}},
+		{"pos", "claude-haiku-4-5", want{"enabled", "", 7388}},
+		{"none", "claude-haiku-4-5", want{"disabled", "", 0}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.virtual+" "+tc.model+" chat", func(t *testing.T) {
+			caller := chatReq("anthropic", tc.model, nil)
+			caller.ChatRequest.Params.Reasoning = &schemas.ChatReasoning{Type: schemas.Ptr("between_tools"), Effort: schemas.Ptr("max")}
+			ctx := effortCtx(tc.virtual, false)
+			body := anthropicChatWire(t, ctx, hook(t, plugin, ctx, caller).ChatRequest)
+			assert.Equal(t, tc.want.thinking, jsonStr(body, "thinking.type"), "%s", body)
+			assert.Equal(t, tc.want.effort, jsonStr(body, "output_config.effort"), "%s", body)
+			assert.EqualValues(t, tc.want.budget, jsonNum(body, "thinking.budget_tokens"), "%s", body)
+			assert.Equal(t, "between_tools", *caller.ChatRequest.Params.Reasoning.Type, "caller unchanged")
+		})
+		t.Run(tc.virtual+" "+tc.model+" responses", func(t *testing.T) {
+			caller := responsesReq("anthropic", tc.model, &schemas.ResponsesParametersReasoning{Type: schemas.Ptr("between_tools"), Effort: schemas.Ptr("max")})
+			caller.ResponsesRequest.Params.MaxOutputTokens = schemas.Ptr(16000)
+			ctx := effortCtx(tc.virtual, false)
+			body := anthropicResponsesWire(t, ctx, hook(t, plugin, ctx, caller).ResponsesRequest)
+			assert.Equal(t, tc.want.thinking, jsonStr(body, "thinking.type"), "%s", body)
+			assert.Equal(t, tc.want.effort, jsonStr(body, "output_config.effort"), "%s", body)
+			assert.EqualValues(t, tc.want.budget, jsonNum(body, "thinking.budget_tokens"), "%s", body)
+		})
+	}
+	// Sonnet 5.5 rejects thinking disabled; with none the type is cleared and no between_tools is sent.
+	caller := chatReq("anthropic", "claude-sonnet-5-5", nil)
+	caller.ChatRequest.Params.Reasoning = &schemas.ChatReasoning{Type: schemas.Ptr("between_tools")}
+	ctx := effortCtx("none", false)
+	out := hook(t, plugin, ctx, caller)
+	assert.Nil(t, out.ChatRequest.Params.Reasoning.Type)
+	body := anthropicChatWire(t, ctx, out.ChatRequest)
+	assert.NotEqual(t, "between_tools", jsonStr(body, "thinking.type"), "%s", body)
+}
+
+// TestEffortPolicyStripsPerMessageEffort is review-3 B2: a Responses system/developer item can carry
+// output_config.effort (Anthropic mid-conversation override); the egress emits it as a per-turn
+// effort that would override the policy. The attempt copy drops effort-only items and strips the
+// override from text-bearing ones; the caller's input is never modified.
+func TestEffortPolicyStripsPerMessageEffort(t *testing.T) {
+	plugin := newEffortTestPlugin(t, `{"version": 1, "enabled": true, "virtual_models": {"r": {"rungs": [
+	  {"model": "claude-sonnet-5-5", "effort": "low"}, {"model": "claude-opus-5-5", "effort": "omit"}]}}}`)
+	user := schemas.ResponsesInputMessageRoleUser
+	system := schemas.ResponsesInputMessageRoleSystem
+	developer := schemas.ResponsesInputMessageRoleDeveloper
+	assistant := schemas.ResponsesInputMessageRoleAssistant
+	msg := func(role schemas.ResponsesMessageRoleType, text string, effort string) schemas.ResponsesMessage {
+		m := schemas.ResponsesMessage{Role: schemas.Ptr(role), Type: schemas.Ptr(schemas.ResponsesMessageTypeMessage)}
+		if text != "" {
+			m.Content = &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr(text)}
+		}
+		if effort != "" {
+			m.OutputConfig = &schemas.ResponsesMessageOutputConfig{Effort: schemas.Ptr(effort)}
+		}
+		return m
+	}
+	for _, model := range []string{"claude-sonnet-5-5", "claude-opus-5-5"} {
+		t.Run(model, func(t *testing.T) {
+			input := []schemas.ResponsesMessage{
+				msg(user, "first", ""),
+				msg(assistant, "ok", ""),
+				msg(system, "be brief", "max"), // text-bearing system item with an override
+				msg(developer, "", "xhigh"),    // effort-only item
+				msg(user, "second", ""),
+			}
+			req := &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &schemas.BifrostResponsesRequest{
+				Provider: "anthropic", Model: model, Input: input,
+				Params: &schemas.ResponsesParameters{MaxOutputTokens: schemas.Ptr(16000)},
+			}}
+			// Control: without the policy the overrides reach the wire.
+			ctrl := anthropicResponsesWire(t, effortCtx("none-such", false), req.ResponsesRequest)
+			require.Contains(t, string(ctrl), `"effort":"max"`, "precondition: the override is emitted: %s", ctrl)
+
+			ctx := effortCtx("r", false)
+			out := hook(t, plugin, ctx, req)
+			body := anthropicResponsesWire(t, ctx, out.ResponsesRequest)
+			for _, e := range []string{`"effort":"max"`, `"effort":"xhigh"`} {
+				assert.NotContains(t, string(body), e, "per-message override stripped: %s", body)
+			}
+			assert.Contains(t, string(body), "be brief", "the system text is kept: %s", body)
+			assert.Len(t, out.ResponsesRequest.Input, 4, "effort-only item dropped from the copy")
+			// Caller history unchanged.
+			require.Len(t, input, 5)
+			assert.Equal(t, "max", *input[2].OutputConfig.Effort)
+			assert.Equal(t, "xhigh", *input[3].OutputConfig.Effort)
+			assert.Same(t, &input[0], &req.ResponsesRequest.Input[0])
+		})
+	}
+}
+
 func TestEffortPolicyBudgetBeatsClientThinkingType(t *testing.T) {
 	plugin := newEffortTestPlugin(t, testEffortPolicyJSON)
 
