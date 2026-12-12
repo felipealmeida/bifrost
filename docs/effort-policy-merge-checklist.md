@@ -10,7 +10,13 @@ For the human who merges this branch. Nothing here is done by the branch itself;
   - `core/schemas/bifrost.go`: one context key `BifrostContextKeyReasoningPolicyOverride`.
   - `core/providers/anthropic/responses.go`: `reasoningPolicyOverride` + two guards, and the exported
     `ShedNativeWitnesses`.
+  - `core/providers/anthropic/chat.go`, `responses.go`: under the override only, `between_tools` is
+    dropped for a serving model that does not accept it, and a policy budget is fitted below
+    `max_tokens` (or thinking dropped when 1024 cannot fit).
   - `core/utils.go`: `ClearContextForInternalRequest` sheds the override and both native witnesses.
+    This also changes behaviour WITHOUT a policy (internal sub-requests no longer inherit the
+    caller's native effort); see docs/effort-policy.md, "Behaviour change that applies without a
+    policy". Rollback of the policy is therefore not byte-identical for internal sub-requests.
 - Provider-harness folder `297. Effort policy per rung (effort-policy) [fork]` with a local stub
   (`tests/e2e/api/runners/effort-policy-fixture.mjs`). It makes no live provider calls.
 
@@ -50,15 +56,32 @@ Optional checks:
 
 ## What is red on the baseline (not caused by this branch)
 
-The full core suite (`cd core && go test ./...`) fails with 41 tests on `origin/expertise-main`
-`3c0612629` and on this branch, with the same test names:
+The full core suite fails with 41 tests on `origin/expertise-main` `3c0612629` (clean worktree,
+2026-12-12). The package-qualified names and causes are in
+`docs/effort-policy-core-baseline-failures.txt`:
 
-- 39 MCP/STDIO tests in `core/internal/mcptests` (and 3 `TestToolsToExecute_*`): the MCP test servers
-  are not built (`make setup-mcp-tests`, needs Node).
-- `TestInjectedWebSearch_ChatStreamCancelBetweenTurnsBillsCompletedTurn` (mcptests).
-- `TestListAllModelsIncludesEveryPageOfASlowLargeProvider` (`core`): a timeout, probably host load.
+- 39 `MCP-FIXTURE` in `core/internal/mcptests`: the STDIO/Node test servers under `examples/mcps` are
+  not built (`make setup-mcp-tests`, needs Node). Signatures: "test-tools-server not found at
+  .../dist/index.js", "MCP client ... is unstable; expected connected", fewer tool results than
+  expected.
+- 1 `CANCEL-BILLING`: `core/internal/mcptests TestInjectedWebSearch_ChatStreamCancelBetweenTurnsBillsCompletedTurn`,
+  "expected: 10, actual: 0" billed tokens after a stream cancel between turns. It uses an in-process
+  fake and does NOT depend on the MCP fixtures. It is flaky: `-count=10` failed 5 of 10 runs on the
+  baseline worktree and 5 of 10 on the branch tip, so a run may show it as passing.
+- 1 `TIMEOUT`: `core TestListAllModelsIncludesEveryPageOfASlowLargeProvider`, "context deadline
+  exceeded" (timing-sensitive).
 
-Compare by NAME: a failure that is not in this list is new and blocks the merge.
+Executable comparison (needs Go and jq; exit code 0 = no new failure):
+
+```sh
+sh docs/effort-policy-core-baseline-compare.sh            # runs cd core && go test ./... -json
+sh docs/effort-policy-core-baseline-compare.sh run.json   # or reuse an existing -json run
+```
+
+To regenerate the baseline itself: `git worktree add --detach /tmp/base origin/expertise-main`, run
+`cd /tmp/base/core && go test ./... -count=1 -json > /tmp/base.json`, then
+`jq -r 'select(.Action=="fail" and .Test!=null and (.Test|contains("/")|not)) | .Package+" "+.Test' /tmp/base.json | sort -u`,
+and remove the worktree with `git worktree remove /tmp/base`.
 
 ## History: squash or keep
 
@@ -68,6 +91,17 @@ The branch has more than 10 commits from three review rounds. Two notes:
   commit fixes it). `bf8564fce` only deletes two test files. Every other commit builds and passes.
 - `61b6c5054` builds and passes, but `gofmt -l core/utils.go` flags it (import order); `6fb836801`
   fixes it.
+
+## Known non-blocking points (left open after the last review round)
+
+- Context ownership: the per-attempt override is a value on the request context; concurrent SDK
+  calls sharing one context are not supported (documented, not enforced).
+- Bedrock/Vertex hosts of Claude were not checked for the native-restore guards and the budget fit
+  (they use their own converters for some paths).
+- The LiteLLM hop-2 table in the Go tests is a copy of `chatgpt_instructions.py`; it can go stale.
+- Terra, Astra 6.2 and Sol 6.2 cannot be sent `none` without a catalog override.
+- The harness covers `/v1/chat/completions` only; Anthropic Messages ingress and Responses are
+  covered by Go tests.
 
 FORK.md forbids rewriting `expertise-main`, not this unpublished branch. Two acceptable choices:
 

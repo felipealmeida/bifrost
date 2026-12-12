@@ -30,6 +30,12 @@ file takes effect without a restart, `"enabled": false` included.
 - File missing, not valid JSON, trailing data after the object, an unknown field, an explicit
   `null` for `gate_header` or `skip`, or ANY bad value: one error line in the log, and the WHOLE policy is ignored: every request passes through
   unchanged. Bifrost does not fail to start. One bad rung never leaves a half-applied policy.
+- Duplicate members: in the policy, a virtual model or a rung, two member names that Go's JSON
+  decoder would bind to the same field are an error (the decoder matches names case-insensitively
+  with Unicode folding, so `gate_header`/`Gate_Header` or `version`/`verſion` collide). In the
+  identifier maps (`virtual_models`, `provider_aliases`, `levels`) only EXACT duplicates are an
+  error: names are looked up case-sensitively, so `heavy` and `Heavy` are two separate virtual
+  models.
 
 See `docs/effort-policy.example.json`. Fields:
 
@@ -144,9 +150,17 @@ the caller sent can override it. The caller's own request is never modified.
   mid-conversation override), which the Anthropic egress would send as a per-turn effort. Effort-only
   items are dropped from the attempt copy; text-bearing items keep their text without the override.
 - Thinking type (`between_tools`): kept only for a positive effort, without a fixed budget, on a
-  model that accepts it (Sonnet 5.5). Otherwise it is cleared: Opus then takes its adaptive path,
-  Haiku derives a budget from the effort (instead of thinking disabled and no effort), and
-  `none`/`off`, `omit` and a fixed `thinking_budget` never keep it.
+  model that accepts it. "Accepts" is decided at egress for the model that SERVES the attempt: the
+  canonical model after key-alias resolution and any catalog override
+  (`supports_between_tools_thinking`), the same lookup the converter uses. By default only Sonnet
+  5.5 accepts it; an opaque alias of Sonnet 5.5 does too. Otherwise it is cleared: Opus then takes
+  its adaptive path, Haiku derives a budget from the effort (instead of thinking disabled and no
+  effort). `none`/`off`, `omit` and a fixed `thinking_budget` never keep it.
+- Fixed `thinking_budget` and `max_tokens`: the budget must stay below the attempt's effective
+  `max_tokens` (after the model's output ceiling). If it does not, it is lowered to
+  `max_tokens - 1`; `max_tokens` is never raised. If even the minimum of 1024 cannot fit
+  (`max_tokens` of 1024 or less), the attempt is sent WITHOUT thinking and one routing log line says
+  `effort-policy: thinking dropped for this attempt ...`.
 - Anthropic Messages ingress (`/anthropic/v1/messages`): Bifrost records the caller's own
   `thinking` and `output_config.effort` and normally restores them at egress. When the policy
   rewrote the attempt, the routing plugin sets `BifrostContextKeyReasoningPolicyOverride` and the
@@ -154,6 +168,15 @@ the caller sent can override it. The caller's own request is never modified.
   `core/providers/anthropic/responses.go`). The key is set to true or false on every attempt the
   hook sees, so it never carries over to the next fallback. Internal plugin sub-requests shed the
   key and both recorded witnesses (`ClearContextForInternalRequest`).
+
+### Behaviour change that applies without a policy
+
+`ClearContextForInternalRequest` (used by plugins for their own internal sub-requests) now also hides
+the caller's recorded Anthropic native EFFORT from the child request. Before this branch the child
+inherited it, so a plugin's own sub-request on Sonnet/Opus could be sent the caller's `effort`
+instead of its own. This is an intentional, independent fix of a pre-existing leak and it applies
+even when no effort policy is loaded or `enabled` is false: rolling back the policy does NOT give
+byte-identical behaviour for those internal sub-requests. The caller's own request is unchanged.
 
 ### Context ownership (one request per context)
 
