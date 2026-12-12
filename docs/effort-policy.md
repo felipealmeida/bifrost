@@ -131,20 +131,39 @@ Luna `none`) on GPT. There is no setting that turns Terra, Astra 6.2 or Sol 6.2 
 
 ### Caller fields that could override the policy
 
+When the policy writes or omits the effort on an attempt, the attempt copy is cleaned so nothing
+the caller sent can override it. The caller's own request is never modified.
+
 - Extra parameters: `thinking`, `reasoning`, `reasoning_effort` and `output_config.effort` are
-  removed from the attempt copy whenever the policy writes or omits the effort. `output_config` is
-  normalized from any JSON-object shape (map, raw JSON, JSON string, struct); its other members
-  (for example `task_budget`) still reach the wire.
-- A fixed `thinking_budget` also clears a caller thinking type (`between_tools`), which the
-  Anthropic converters would otherwise prefer over the budget.
+  removed. `output_config` is normalized from any JSON-object shape (map, raw JSON, JSON string,
+  struct); its other members (for example `task_budget` or a format) still reach the wire. An
+  `output_config` that is NOT exactly one JSON object (null, a typed nil, an empty object, a scalar,
+  an array, or a string with data after the object) is dropped, because the final passthrough merge
+  would otherwise replace the whole generated `output_config` with it.
+- Responses input: a system or developer item can carry `output_config.effort` (the Anthropic
+  mid-conversation override), which the Anthropic egress would send as a per-turn effort. Effort-only
+  items are dropped from the attempt copy; text-bearing items keep their text without the override.
+- Thinking type (`between_tools`): kept only for a positive effort, without a fixed budget, on a
+  model that accepts it (Sonnet 5.5). Otherwise it is cleared: Opus then takes its adaptive path,
+  Haiku derives a budget from the effort (instead of thinking disabled and no effort), and
+  `none`/`off`, `omit` and a fixed `thinking_budget` never keep it.
 - Anthropic Messages ingress (`/anthropic/v1/messages`): Bifrost records the caller's own
   `thinking` and `output_config.effort` and normally restores them at egress. When the policy
-  rewrote the attempt, the routing plugin sets `BifrostContextKeyReasoningPolicyOverride` for that
-  attempt and the Anthropic egress does not restore them (small fork change in
+  rewrote the attempt, the routing plugin sets `BifrostContextKeyReasoningPolicyOverride` and the
+  Anthropic egress does not restore them (small fork change in
   `core/providers/anthropic/responses.go`). The key is set to true or false on every attempt the
-  hook sees, so it never carries over to the next fallback. The caller's thinking MODE on the
-  neutral request (`between_tools`) is kept with a positive effort; `omit` and a fixed budget
-  clear it.
+  hook sees, so it never carries over to the next fallback. Internal plugin sub-requests shed the
+  key and both recorded witnesses (`ClearContextForInternalRequest`).
+
+### Context ownership (one request per context)
+
+The override above is a value on the request's `BifrostContext`, written once per attempt. That is
+correct when one context belongs to one request and its attempts run one after another, which is
+how the HTTP gateway works (a new context per HTTP request). It is NOT safe when two requests share
+one context at the same time: Go SDK calls made with a nil context reuse the client's own context
+(`core/bifrost.go`, for example `ResponsesRequest`), and two of them running concurrently could read
+each other's value. The effort policy is supported only on the HTTP gateway, or on SDK calls that
+pass their own context per request.
 
 ### Requests the policy cannot change
 
