@@ -70,9 +70,10 @@ type EffortPolicy struct {
 	Version int    `json:"version"`
 	// Enabled false turns the whole policy off (rollback; read at start, so it needs a restart).
 	Enabled bool `json:"enabled"`
-	// GateHeader, when set, limits the policy to requests that carry this header (canary).
-	// A supplied blank value is an error, never an open gate.
-	GateHeader *string `json:"gate_header,omitempty"`
+	// GateHeader, when present, limits the policy to requests that carry this header (canary).
+	// Absent means no gate. Present but null, blank, not a string or not an HTTP token is an
+	// error, never an open gate.
+	GateHeader presentField `json:"gate_header"`
 	// ProviderAliases maps a provider (account) name to a logical provider. Rungs whose
 	// providers share a logical provider count as one provider for the one-model-per-provider
 	// rule (for example both ChatGPT accounts -> "chatgpt").
@@ -115,8 +116,9 @@ type EffortRung struct {
 	// 4.5). The converter uses the budget instead of the effort, so it needs an explicit
 	// positive Effort and excludes Cap; adaptive-only models ignore it and reject it here.
 	ThinkingBudget *int `json:"thinking_budget,omitempty"`
-	// Skip is not supported (review S3): parsed only to reject it with a clear message.
-	Skip *bool `json:"skip,omitempty"`
+	// Skip is not supported (review S3): parsed only to reject it (any value, null included)
+	// with a clear message.
+	Skip presentField `json:"skip"`
 }
 
 // ParseEffortPolicy decodes and validates a policy. Any bad entry rejects the whole policy.
@@ -140,12 +142,15 @@ func (policy *EffortPolicy) validate() error {
 	if policy.Version != 1 {
 		return fmt.Errorf("unsupported version %d (want 1)", policy.Version)
 	}
-	if policy.GateHeader != nil {
-		header := strings.ToLower(strings.TrimSpace(*policy.GateHeader))
-		if header == "" || strings.ContainsAny(header, " \t:") {
-			return fmt.Errorf("gate_header %q is blank or not a header name (omit the field for no gate)", *policy.GateHeader)
+	if policy.GateHeader.set {
+		var header string
+		if err := json.Unmarshal(policy.GateHeader.raw, &header); err != nil || string(policy.GateHeader.raw) == "null" {
+			return fmt.Errorf("gate_header must be a header name string, got %s (omit the field for no gate)", policy.GateHeader.raw)
 		}
-		policy.gateHeader = header
+		if !isHTTPToken(header) {
+			return fmt.Errorf("gate_header %q is not an HTTP header name (RFC 7230 token); omit the field for no gate", header)
+		}
+		policy.gateHeader = strings.ToLower(header)
 	}
 	for account, logical := range policy.ProviderAliases {
 		if strings.TrimSpace(account) == "" || strings.TrimSpace(logical) == "" {
@@ -207,7 +212,7 @@ func (vm *EffortVirtualModel) validateRung(rung *EffortRung) error {
 	if rung.Provider != strings.TrimSpace(rung.Provider) {
 		return errors.New("provider must not have surrounding spaces")
 	}
-	if rung.Skip != nil {
+	if rung.Skip.set {
 		return errors.New(`"skip" is not supported until the all-skipped and session-affinity semantics are specified (review S3); remove it`)
 	}
 	if rung.Effort != "" && !isEffortValue(rung.Effort) {
@@ -239,6 +244,38 @@ func (vm *EffortVirtualModel) validateRung(rung *EffortRung) error {
 		}
 	}
 	return nil
+}
+
+// presentField records whether a JSON field was present at all, and its raw value. A plain
+// pointer cannot tell an absent field from an explicit null; this can, because encoding/json
+// calls UnmarshalJSON for a present field even when its value is null.
+type presentField struct {
+	set bool
+	raw json.RawMessage
+}
+
+func (f *presentField) UnmarshalJSON(data []byte) error {
+	f.set = true
+	f.raw = append(json.RawMessage(nil), data...)
+	return nil
+}
+
+// isHTTPToken reports an RFC 7230 token: one or more tchar
+// ("!#$%&'*+-.^_`|~", DIGIT, ALPHA), which is what a header field name must be.
+func isHTTPToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (policy *EffortPolicy) logicalProvider(provider string) string {

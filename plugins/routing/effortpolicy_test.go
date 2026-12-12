@@ -155,6 +155,9 @@ func TestParseEffortPolicy(t *testing.T) {
 
 	noGate := mustParseEffortPolicy(t, `{"version": 1, "enabled": true, "virtual_models": {}}`)
 	assert.Empty(t, noGate.gateHeader, "an absent gate_header means no gate")
+
+	token := mustParseEffortPolicy(t, `{"version": 1, "enabled": true, "gate_header": "X-Ait_Effort.Policy!1", "virtual_models": {}}`)
+	assert.Equal(t, "x-ait_effort.policy!1", token.gateHeader, "any RFC 7230 token is accepted, lowercased")
 }
 
 func TestParseEffortPolicyRejects(t *testing.T) {
@@ -170,6 +173,12 @@ func TestParseEffortPolicyRejects(t *testing.T) {
 		"blank gate header":         `{"version": 1, "enabled": true, "gate_header": "  ", "virtual_models": {}}`,
 		"empty gate header":         `{"version": 1, "enabled": true, "gate_header": "", "virtual_models": {}}`,
 		"gate header with space":    `{"version": 1, "enabled": true, "gate_header": "x ait", "virtual_models": {}}`,
+		"padded gate header":        `{"version": 1, "enabled": true, "gate_header": " x-ait", "virtual_models": {}}`,
+		"null gate header":          `{"version": 1, "enabled": true, "gate_header": null, "virtual_models": {}}`,
+		"number gate header":        `{"version": 1, "enabled": true, "gate_header": 1, "virtual_models": {}}`,
+		"gate header with colon":    `{"version": 1, "enabled": true, "gate_header": "x-ait:1", "virtual_models": {}}`,
+		"gate header non-ascii":     `{"version": 1, "enabled": true, "gate_header": "x-ait-é", "virtual_models": {}}`,
+		"gate header separator":     `{"version": 1, "enabled": true, "gate_header": "x(ait)", "virtual_models": {}}`,
 		"empty virtual model name":  `{"version": 1, "virtual_models": {"": {"rungs": []}}}`,
 		"blank virtual model name":  `{"version": 1, "virtual_models": {"  ": {"rungs": []}}}`,
 		"padded virtual model name": `{"version": 1, "virtual_models": {" a": {"rungs": []}}}`,
@@ -190,6 +199,7 @@ func TestParseEffortPolicyRejects(t *testing.T) {
 		"cap omit":                  vm(`{"model": "m", "cap": "omit"}`),
 		"skip true":                 vm(`{"model": "m", "skip": true}`),
 		"skip false":                vm(`{"model": "m", "skip": false}`),
+		"skip null":                 vm(`{"model": "m", "skip": null}`),
 		"budget below minimum":      vm(`{"model": "claude-haiku-4-5", "effort": "low", "thinking_budget": 1023}`),
 		"budget only":               vm(`{"model": "claude-haiku-4-5", "thinking_budget": 4096}`),
 		"budget with none":          vm(`{"model": "claude-haiku-4-5", "effort": "none", "thinking_budget": 4096}`),
@@ -224,6 +234,12 @@ func TestLoadEffortPolicyFromEnv(t *testing.T) {
 	// One bad rung among good ones disables the whole policy.
 	oneBadRung := filepath.Join(dir, "one-bad-rung.json")
 	require.NoError(t, os.WriteFile(oneBadRung, []byte(strings.Replace(testEffortPolicyJSON, `"effort": "low"}`, `"effort": "lo"}`, 1)), 0o600))
+	// An explicit null gate would otherwise read as "no gate" and open the policy to all traffic.
+	nullGate := filepath.Join(dir, "null-gate.json")
+	require.NoError(t, os.WriteFile(nullGate, []byte(strings.Replace(testEffortPolicyJSON, `"gate_header": "X-AIT-Effort-Policy"`, `"gate_header": null`, 1)), 0o600))
+	// A null skip on one rung is still a skip entry.
+	nullSkip := filepath.Join(dir, "null-skip.json")
+	require.NoError(t, os.WriteFile(nullSkip, []byte(strings.Replace(testEffortPolicyJSON, `"effort": "low"}`, `"effort": "low", "skip": null}`, 1)), 0o600))
 
 	t.Setenv(EffortPolicyEnvVar, "")
 	assert.Nil(t, loadEffortPolicyFromEnv(rules.NewMockLogger()), "no variable: feature off")
@@ -231,18 +247,22 @@ func TestLoadEffortPolicyFromEnv(t *testing.T) {
 	t.Setenv(EffortPolicyEnvVar, good)
 	assert.NotNil(t, loadEffortPolicyFromEnv(rules.NewMockLogger()))
 
-	for _, path := range []string{bad, oneBadRung, filepath.Join(dir, "missing.json")} {
+	for _, path := range []string{bad, oneBadRung, nullGate, nullSkip, filepath.Join(dir, "missing.json")} {
 		t.Setenv(EffortPolicyEnvVar, path)
 		logger := &countingLogger{MockLogger: rules.NewMockLogger()}
 		assert.Nil(t, loadEffortPolicyFromEnv(logger), "a bad file is pass-through, not a crash: %s", path)
 		assert.Equal(t, 1, logger.errors, "a bad file is one log line: %s", path)
 	}
 
-	// The plugin itself still starts with a bad file and passes requests through.
-	t.Setenv(EffortPolicyEnvVar, oneBadRung)
-	plugin := newEffortTestPlugin(t, "")
-	req := chatReq("qwen-kv-router", "ai-server1-local", schemas.Ptr("high"))
-	assert.Same(t, req, hook(t, plugin, effortCtx("standard", true), req))
+	// The plugin itself still starts with a bad file and passes requests through, gated or not.
+	for _, path := range []string{oneBadRung, nullGate, nullSkip} {
+		t.Setenv(EffortPolicyEnvVar, path)
+		plugin := newEffortTestPlugin(t, "")
+		for _, gate := range []bool{true, false} {
+			req := chatReq("qwen-kv-router", "ai-server1-local", schemas.Ptr("high"))
+			assert.Same(t, req, hook(t, plugin, effortCtx("standard", gate), req), "%s gate=%t", path, gate)
+		}
+	}
 }
 
 // TestEffortPolicyExampleFileParses keeps docs/effort-policy.example.json valid.
@@ -983,7 +1003,9 @@ type exportRule struct {
 }
 
 // checkPolicyAgainstExport returns one message per problem. The virtual model of a rule is read
-// from its CEL expression "model == '<name>'" (the shape every opencode-* rule uses).
+// from its CEL expression "model == '<name>'" (the shape every opencode-* rule uses). The
+// one-model-per-provider rule is checked per virtual model ACROSS all its rules (the base rule and
+// its -cloud / -local twins), because they are one virtual model to the policy.
 func checkPolicyAgainstExport(t *testing.T, policy *EffortPolicy, raw []byte) []string {
 	t.Helper()
 	var export struct {
@@ -996,32 +1018,31 @@ func checkPolicyAgainstExport(t *testing.T, policy *EffortPolicy, raw []byte) []
 		if !rule.Enabled {
 			continue
 		}
-		const prefix = "model == '"
-		i := strings.Index(rule.CelExpression, prefix)
-		if i < 0 {
+		name, ok := virtualModelOfCEL(rule.CelExpression)
+		if !ok {
 			continue
 		}
-		rest := rule.CelExpression[i+len(prefix):]
-		name := rest[:strings.Index(rest, "'")]
-		var chain [][2]string
 		for _, target := range rule.Targets {
-			chain = append(chain, [2]string{target.Provider, target.Model})
+			chains[name] = append(chains[name], [2]string{target.Provider, target.Model})
 		}
 		for _, fb := range rule.Fallbacks {
 			provider, model, _ := strings.Cut(fb, "/")
-			chain = append(chain, [2]string{provider, model})
+			chains[name] = append(chains[name], [2]string{provider, model})
+		}
+	}
+	for name, chain := range chains {
+		if _, inPolicy := policy.VirtualModels[name]; !inPolicy {
+			continue
 		}
 		models := map[string]string{}
 		for _, r := range chain {
 			logical := policy.logicalProvider(r[0])
 			if other, ok := models[logical]; ok && other != r[1] {
-				if _, inPolicy := policy.VirtualModels[name]; inPolicy {
-					problems = append(problems, fmt.Sprintf("rule %s: provider %s has two models (%s, %s)", rule.Name, logical, other, r[1]))
-				}
+				problems = append(problems, fmt.Sprintf("virtual model %s: provider %s has two models (%s, %s) across its rules", name, logical, other, r[1]))
+				continue
 			}
 			models[logical] = r[1]
 		}
-		chains[name] = append(chains[name], chain...)
 	}
 	for name, vm := range policy.VirtualModels {
 		chain, ok := chains[name]
@@ -1059,6 +1080,51 @@ func checkPolicyAgainstExport(t *testing.T, policy *EffortPolicy, raw []byte) []
 	return unique
 }
 
+// virtualModelOfCEL reads "<name>" out of a CEL expression containing "model == '<name>'". A
+// missing or unterminated quote is not a match.
+func virtualModelOfCEL(cel string) (string, bool) {
+	const prefix = "model == '"
+	i := strings.Index(cel, prefix)
+	if i < 0 {
+		return "", false
+	}
+	rest := cel[i+len(prefix):]
+	end := strings.IndexByte(rest, '\'')
+	if end <= 0 {
+		return "", false
+	}
+	return rest[:end], true
+}
+
+// TestCheckPolicyAgainstExportAcrossTwins: each rule alone has one model per provider, but the
+// -cloud twin uses a different Claude model than the base rule. To the policy they are the same
+// virtual model, so this is two models on one provider.
+func TestCheckPolicyAgainstExportAcrossTwins(t *testing.T) {
+	export := []byte(`{"rules": [
+	  {"name": "opencode-review", "enabled": true, "cel_expression": "model == 'review'",
+	   "targets": [{"provider": "chatgpt-xdpnet", "model": "astra"}], "fallbacks": ["teamclaude-canary/claude-opus-5-5"]},
+	  {"name": "opencode-review-cloud", "enabled": true, "cel_expression": "model == 'review' && 'x-ait-mode' in headers && headers['x-ait-mode'] == 'cloud'",
+	   "targets": [{"provider": "chatgpt-pessoal", "model": "astra"}], "fallbacks": ["teamclaude-canary/claude-sonnet-5-5"]},
+	  {"name": "broken", "enabled": true, "cel_expression": "model == 'review", "targets": [{"provider": "x", "model": "y"}]},
+	  {"name": "empty", "enabled": true, "cel_expression": "model == ''", "targets": [{"provider": "x", "model": "y"}]}]}`)
+	policy := mustParseEffortPolicy(t, `{"version": 1, "enabled": true,
+	  "provider_aliases": {"chatgpt-xdpnet": "chatgpt", "chatgpt-pessoal": "chatgpt"},
+	  "virtual_models": {"review": {"rungs": [{"model": "astra", "effort": "high"},
+	    {"provider": "teamclaude-canary", "model": "claude-opus-5-5", "effort": "xhigh"}]}}}`)
+	problems := checkPolicyAgainstExport(t, policy, export)
+	assert.Contains(t, problems, "virtual model review: provider teamclaude-canary has two models (claude-opus-5-5, claude-sonnet-5-5) across its rules")
+	assert.Contains(t, problems, "virtual model review: chain rung teamclaude-canary/claude-sonnet-5-5 has no policy entry (pass-through)")
+	for _, p := range problems {
+		assert.NotContains(t, p, "x/y", "rules with an unterminated or empty model quote are ignored")
+	}
+
+	for cel, want := range map[string]string{"model == 'a'": "a", "model == 'a' && x": "a", "model == 'a": "", "model == ''": "", "x": ""} {
+		got, ok := virtualModelOfCEL(cel)
+		assert.Equal(t, want, got, cel)
+		assert.Equal(t, want != "", ok, cel)
+	}
+}
+
 func TestCheckPolicyAgainstExport(t *testing.T) {
 	export := []byte(`{"rules": [
 	  {"name": "opencode-standard", "enabled": true, "cel_expression": "model == 'standard'",
@@ -1075,7 +1141,7 @@ func TestCheckPolicyAgainstExport(t *testing.T) {
 	    "ghost": {"rungs": []}}}`)
 	problems := checkPolicyAgainstExport(t, policy, export)
 	assert.ElementsMatch(t, []string{
-		"rule opencode-standard: provider teamclaude-canary has two models (claude-sonnet-5-5, claude-haiku-4-5)",
+		"virtual model standard: provider teamclaude-canary has two models (claude-sonnet-5-5, claude-haiku-4-5) across its rules",
 		"virtual model standard: rung /luna is in no chain (dead entry)",
 		"virtual model standard: chain rung teamclaude-canary/claude-haiku-4-5 has no policy entry (pass-through)",
 		"virtual model ghost: no routing rule matches it",
