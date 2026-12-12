@@ -1,0 +1,37 @@
+{
+  "_comment": "EXAMPLE only. Effort per rung for the expertise fork effort policy (plugins/routing/effortpolicy.go, docs/effort-policy.md). The real values are decided by Felipe and live in ai-terminal-config.",
+  "version": 1,
+  "enabled": true,
+  "gate_header": "x-ait-effort-policy",
+  "virtual_models": {
+    "standard": {
+      "_comment": "Job model: the policy decides, the client effort is dropped. Q4 low, Terra medium, Sonnet high.",
+      "client": "ignore",
+      "default_level": "medium",
+      "rungs": [
+        {"provider": "qwen-kv-router", "model": "ai-server1-local", "effort": "low"},
+        {"model": "bifrost-chatgpt-gpt-6.1-terra", "effort": "medium"},
+        {"provider": "teamclaude-canary", "model": "claude-sonnet-5-5", "effort": "high"}
+      ]
+    },
+    "heavy": {
+      "_comment": "Interactive class: the client level is translated per rung; high when the client sends none.",
+      "client": "translate",
+      "default_level": "high",
+      "rungs": [
+        {"provider": "teamclaude-canary", "model": "claude-sonnet-5-5", "levels": {"low": "high", "medium": "xhigh", "high": "xhigh"}},
+        {"model": "bifrost-chatgpt-gpt-6.2-sol", "levels": {"low": "low", "medium": "medium", "high": "medium"}},
+        {"provider": "qwen-kv-router", "model": "ai-server1-local", "levels": {"medium": "high", "max": "xhigh"}}
+      ]
+    },
+    "fast": {
+      "_comment": "Titles and summaries: no thinking on Luna and Haiku, Q4 low. Haiku is capped at medium if a level is ever set.",
+      "client": "ignore",
+      "rungs": [
+        {"model": "bifrost-chatgpt-gpt-6-luna", "effort": "none"},
+        {"provider": "teamclaude-canary", "model": "claude-haiku-4-5", "effort": "none", "cap": "medium"},
+        {"provider": "qwen-kv-router", "model": "ai-server1-local", "effort": "low"}
+      ]
+    }
+  }
+}

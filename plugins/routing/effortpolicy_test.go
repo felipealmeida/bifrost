@@ -314,3 +314,9 @@ func TestEffortPolicyCloneIsolation(t *testing.T) {
 	assert.Equal(t, "claude-sonnet-5-5", outFb1.ChatRequest.Model)
 }
 
+// TestEffortPolicyExampleFileParses keeps docs/effort-policy.example.json valid.
+func TestEffortPolicyExampleFileParses(t *testing.T) {
+	policy, err := LoadEffortPolicy(filepath.Join("..", "..", "docs", "effort-policy.example.json"))
+	require.NoError(t, err)
+	assert.Len(t, policy.VirtualModels, 3)
+}
