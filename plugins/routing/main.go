@@ -115,6 +115,10 @@ type RoutingPlugin struct {
 	// /v1/responses; it stays nil until wired, in which case no fallback runs.
 	responsesRequestExecutor atomic.Pointer[ResponsesRequestExecutor]
 	decisionRequestExecutor  atomic.Pointer[DecisionRequestExecutor]
+
+	// effortPolicy is the per-rung reasoning effort policy (expertise fork, effortpolicy.go).
+	// Nil means pass-through.
+	effortPolicy atomic.Pointer[EffortPolicy]
 }
 
 // Init initializes and returns a routing plugin instance.
@@ -177,6 +181,7 @@ func InitFromStore(
 		semanticClassifier: complexity.NewSemanticClassifier(ctx, logger),
 		llmClassifier:      complexity.NewLLMClassifier(logger),
 	}
+	plugin.effortPolicy.Store(loadEffortPolicyFromEnv(logger))
 	if config != nil && config.KVStore != nil {
 		plugin.sessionStore = newComplexitySessionStore(config.KVStore, complexitySessionInactivityTTL)
 		plugin.turnTierStore = &complexityTurnTierStore{store: config.KVStore}
@@ -583,9 +588,11 @@ func (p *RoutingPlugin) applyRoutingRules(ctx *schemas.BifrostContext, req *sche
 	return decision, nil
 }
 
-// PreLLMHook implements schemas.LLMPlugin (no-op).
-func (p *RoutingPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
-	return req, nil, nil
+// PreLLMHook implements schemas.LLMPlugin. Core runs it on the primary and on every fallback,
+// with that rung already on the request; it applies the effort policy (effortpolicy.go).
+func (p *RoutingPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	req, shortCircuit := p.applyEffortPolicy(ctx, req)
+	return req, shortCircuit, nil
 }
 
 // PostLLMHook stamps routing-classification telemetry onto the response.
