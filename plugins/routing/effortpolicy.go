@@ -9,22 +9,27 @@ package routing
 // and the PreLLMHook writes it. Core runs PreLLMHook on the primary and again on every fallback,
 // with that rung's provider and model already on the request, so the hook sees each rung once.
 //
-// Core builds each fallback request with a shallow copy (prepareFallbackRequest): Params and
-// Params.Reasoning are the same pointers for every attempt. The hook therefore never writes into
-// the incoming request; it clones the request, Params and Reasoning before it writes.
+// Core builds each fallback request with a shallow copy (prepareFallbackRequest): Params,
+// Params.Reasoning and Params.ExtraParams are the same objects for every attempt, and some
+// converters delete keys from ExtraParams. The hook therefore never writes into the incoming
+// request; it copies the request, Params, Reasoning and (deeply) ExtraParams before it writes.
 //
 // The policy is a JSON file named by BIFROST_EFFORT_POLICY, read once when the plugin starts. A
 // missing variable means the feature is off. A file that cannot be read or does not validate is
-// logged once and ignored: every request passes through unchanged, the router never fails on it.
+// logged once and ignored as a whole: every request passes through unchanged, the router never
+// fails on it. A parsed policy is never modified; replacing it swaps the pointer.
 // See docs/effort-policy.md.
 
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
+	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -34,28 +39,47 @@ const EffortPolicyEnvVar = "BIFROST_EFFORT_POLICY"
 const (
 	effortClientIgnore    = "ignore"
 	effortClientTranslate = "translate"
-	// effortOmit removes the reasoning effort (and budget) from the request, so the provider
-	// gets no reasoning field and uses its own default.
-	effortOmit = "omit"
-	// EffortPolicySkipErrorType marks the short-circuit error of a skipped rung.
-	EffortPolicySkipErrorType = "effort_policy_skip"
-	effortPolicyLogPrefix     = "effort-policy: "
+	// effortOmit removes the whole reasoning object (and the native thinking / effort fields in
+	// ExtraParams) from the attempt, so the provider applies its own default. It does NOT disable
+	// thinking: Opus and Sonnet 5.5 think adaptively by default.
+	effortOmit            = "omit"
+	effortPolicyLogPrefix = "effort-policy: "
+	// minThinkingBudget is Anthropic's minimum budget_tokens.
+	minThinkingBudget = anthropic.MinimumReasoningMaxTokens
+	// maxLoggedEffortLen bounds a client-supplied effort string in log lines.
+	maxLoggedEffortLen = 16
 )
 
-// effortRank orders the abstract levels, used only for a rung cap. "off" ranks with "none".
+// effortRank holds the known levels and orders them for a rung cap. "off" ranks with "none".
 var effortRank = map[string]int{
 	"none": 0, "off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6,
 }
+
+// isEffortLevel reports a known level (not "omit").
+func isEffortLevel(v string) bool { _, ok := effortRank[v]; return ok }
+
+// isEffortValue reports a value a rung may write: a known level or "omit".
+func isEffortValue(v string) bool { return v == effortOmit || isEffortLevel(v) }
+
+// disablesReasoning reports a value that turns reasoning off or removes it.
+func disablesReasoning(v string) bool { return v == "none" || v == "off" || v == effortOmit }
 
 // EffortPolicy is the whole policy file.
 type EffortPolicy struct {
 	Comment string `json:"_comment,omitempty"`
 	Version int    `json:"version"`
-	// Enabled false turns the whole policy off (rollback without a new image).
+	// Enabled false turns the whole policy off (rollback; read at start, so it needs a restart).
 	Enabled bool `json:"enabled"`
 	// GateHeader, when set, limits the policy to requests that carry this header (canary).
-	GateHeader    string                         `json:"gate_header,omitempty"`
-	VirtualModels map[string]*EffortVirtualModel `json:"virtual_models"`
+	// A supplied blank value is an error, never an open gate.
+	GateHeader *string `json:"gate_header,omitempty"`
+	// ProviderAliases maps a provider (account) name to a logical provider. Rungs whose
+	// providers share a logical provider count as one provider for the one-model-per-provider
+	// rule (for example both ChatGPT accounts -> "chatgpt").
+	ProviderAliases map[string]string              `json:"provider_aliases,omitempty"`
+	VirtualModels   map[string]*EffortVirtualModel `json:"virtual_models"`
+
+	gateHeader string // normalized GateHeader, "" when there is no gate
 }
 
 // EffortVirtualModel is the policy of one virtual model. Its -cloud and -local routing twins
@@ -68,7 +92,7 @@ type EffortVirtualModel struct {
 	// "translate" (the client effort is the abstract level, mapped per rung through Levels).
 	Client string `json:"client,omitempty"`
 	// DefaultLevel is used when a rung has no Effort, or with "translate" when the client sends
-	// no effort.
+	// no (known) effort.
 	DefaultLevel string       `json:"default_level,omitempty"`
 	Rungs        []EffortRung `json:"rungs"`
 }
@@ -77,25 +101,25 @@ type EffortVirtualModel struct {
 type EffortRung struct {
 	Comment string `json:"_comment,omitempty"`
 	// Provider empty matches any provider that serves Model (for example two accounts of the
-	// same ChatGPT model).
+	// same ChatGPT model). Such a rung cannot be checked against the one-model-per-provider rule.
 	Provider string `json:"provider,omitempty"`
 	Model    string `json:"model"`
 	// Effort is the native value written to the reasoning effort: a level, "none", "off", or
-	// "omit" (no reasoning field). Empty means DefaultLevel.
+	// "omit". Empty means DefaultLevel.
 	Effort string `json:"effort,omitempty"`
 	// Levels maps a client level to this rung's native effort, used with client "translate".
 	Levels map[string]string `json:"levels,omitempty"`
 	// Cap lowers this rung only, never the other rungs (for example Haiku "medium").
 	Cap string `json:"cap,omitempty"`
-	// ThinkingBudget sets the reasoning budget in tokens (Anthropic budget thinking).
+	// ThinkingBudget sets the reasoning budget in tokens, for Anthropic budget thinking (Haiku
+	// 4.5). The converter uses the budget instead of the effort, so it needs an explicit
+	// positive Effort and excludes Cap; adaptive-only models ignore it and reject it here.
 	ThinkingBudget *int `json:"thinking_budget,omitempty"`
-	// Skip makes the hook refuse this rung with a short-circuit error; core moves to the next
-	// fallback (a capability floor).
-	Skip bool `json:"skip,omitempty"`
+	// Skip is not supported (review S3): parsed only to reject it with a clear message.
+	Skip *bool `json:"skip,omitempty"`
 }
 
-// ParseEffortPolicy decodes and validates a policy. Unknown fields are an error, so a typo
-// disables the policy instead of silently dropping a rule.
+// ParseEffortPolicy decodes and validates a policy. Any bad entry rejects the whole policy.
 func ParseEffortPolicy(data []byte) (*EffortPolicy, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -103,36 +127,125 @@ func ParseEffortPolicy(data []byte) (*EffortPolicy, error) {
 	if err := dec.Decode(&policy); err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
 	}
-	if policy.Version != 1 {
-		return nil, fmt.Errorf("unsupported version %d (want 1)", policy.Version)
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("decode: trailing data after the policy object")
 	}
-	policy.GateHeader = strings.ToLower(strings.TrimSpace(policy.GateHeader))
-	for name, vm := range policy.VirtualModels {
-		if vm == nil {
-			return nil, fmt.Errorf("virtual model %q: empty entry", name)
-		}
-		if vm.Client != "" && vm.Client != effortClientIgnore && vm.Client != effortClientTranslate {
-			return nil, fmt.Errorf("virtual model %q: client must be %q or %q, got %q", name, effortClientIgnore, effortClientTranslate, vm.Client)
-		}
-		seen := make(map[string]bool, len(vm.Rungs))
-		for i, rung := range vm.Rungs {
-			if rung.Model == "" {
-				return nil, fmt.Errorf("virtual model %q rung %d: model is required", name, i)
-			}
-			key := rung.Provider + "/" + rung.Model
-			if seen[key] {
-				return nil, fmt.Errorf("virtual model %q: rung %s listed twice", name, key)
-			}
-			seen[key] = true
-			if _, ok := effortRank[rung.Cap]; rung.Cap != "" && !ok {
-				return nil, fmt.Errorf("virtual model %q rung %s: unknown cap %q", name, key, rung.Cap)
-			}
-			if rung.ThinkingBudget != nil && *rung.ThinkingBudget <= 0 {
-				return nil, fmt.Errorf("virtual model %q rung %s: thinking_budget must be positive", name, key)
-			}
-		}
+	if err := policy.validate(); err != nil {
+		return nil, err
 	}
 	return &policy, nil
+}
+
+func (policy *EffortPolicy) validate() error {
+	if policy.Version != 1 {
+		return fmt.Errorf("unsupported version %d (want 1)", policy.Version)
+	}
+	if policy.GateHeader != nil {
+		header := strings.ToLower(strings.TrimSpace(*policy.GateHeader))
+		if header == "" || strings.ContainsAny(header, " \t:") {
+			return fmt.Errorf("gate_header %q is blank or not a header name (omit the field for no gate)", *policy.GateHeader)
+		}
+		policy.gateHeader = header
+	}
+	for account, logical := range policy.ProviderAliases {
+		if strings.TrimSpace(account) == "" || strings.TrimSpace(logical) == "" {
+			return fmt.Errorf("provider_aliases: blank name in %q -> %q", account, logical)
+		}
+	}
+	for name, vm := range policy.VirtualModels {
+		if err := policy.validateVirtualModel(name, vm); err != nil {
+			return fmt.Errorf("virtual model %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func (policy *EffortPolicy) validateVirtualModel(name string, vm *EffortVirtualModel) error {
+	if strings.TrimSpace(name) == "" || name != strings.TrimSpace(name) || strings.Contains(name, "/") {
+		return errors.New("name must be non-blank, without surrounding spaces or '/'")
+	}
+	if vm == nil {
+		return errors.New("empty entry")
+	}
+	if vm.Client != "" && vm.Client != effortClientIgnore && vm.Client != effortClientTranslate {
+		return fmt.Errorf("client must be %q or %q, got %q", effortClientIgnore, effortClientTranslate, vm.Client)
+	}
+	if vm.DefaultLevel != "" && !isEffortValue(vm.DefaultLevel) {
+		return fmt.Errorf("unknown default_level %q", vm.DefaultLevel)
+	}
+	if vm.Client == effortClientTranslate && vm.DefaultLevel == effortOmit {
+		return errors.New(`default_level "omit" is not a level for client "translate"`)
+	}
+	seen := make(map[string]bool, len(vm.Rungs))
+	modelByProvider := make(map[string]string, len(vm.Rungs))
+	for i := range vm.Rungs {
+		rung := &vm.Rungs[i]
+		key := rung.Provider + "/" + rung.Model
+		if err := vm.validateRung(rung); err != nil {
+			return fmt.Errorf("rung %d (%s): %w", i, key, err)
+		}
+		if seen[key] {
+			return fmt.Errorf("rung %s listed twice", key)
+		}
+		seen[key] = true
+		if rung.Provider == "" {
+			continue
+		}
+		logical := policy.logicalProvider(rung.Provider)
+		if other, ok := modelByProvider[logical]; ok && other != rung.Model {
+			return fmt.Errorf("provider %q has two models (%s, %s): one model per provider per virtual model", logical, other, rung.Model)
+		}
+		modelByProvider[logical] = rung.Model
+	}
+	return nil
+}
+
+func (vm *EffortVirtualModel) validateRung(rung *EffortRung) error {
+	if strings.TrimSpace(rung.Model) == "" || rung.Model != strings.TrimSpace(rung.Model) {
+		return errors.New("model is required and must not have surrounding spaces")
+	}
+	if rung.Provider != strings.TrimSpace(rung.Provider) {
+		return errors.New("provider must not have surrounding spaces")
+	}
+	if rung.Skip != nil {
+		return errors.New(`"skip" is not supported until the all-skipped and session-affinity semantics are specified (review S3); remove it`)
+	}
+	if rung.Effort != "" && !isEffortValue(rung.Effort) {
+		return fmt.Errorf("unknown effort %q", rung.Effort)
+	}
+	for client, native := range rung.Levels {
+		if !isEffortLevel(client) {
+			return fmt.Errorf("levels: unknown client level %q", client)
+		}
+		if !isEffortValue(native) {
+			return fmt.Errorf("levels: unknown effort %q for %q", native, client)
+		}
+	}
+	if rung.Cap != "" && !isEffortLevel(rung.Cap) {
+		return fmt.Errorf("unknown cap %q", rung.Cap)
+	}
+	if rung.ThinkingBudget != nil {
+		switch {
+		case *rung.ThinkingBudget < minThinkingBudget:
+			return fmt.Errorf("thinking_budget %d is below the provider minimum %d", *rung.ThinkingBudget, minThinkingBudget)
+		case rung.Effort == "" || disablesReasoning(rung.Effort):
+			return errors.New("thinking_budget needs an explicit effort that enables reasoning (the budget replaces it on the wire)")
+		case len(rung.Levels) > 0 || vm.Client == effortClientTranslate:
+			return errors.New(`thinking_budget is a fixed budget and cannot be combined with "levels" or client "translate"`)
+		case rung.Cap != "":
+			return errors.New("thinking_budget and cap contradict each other: the budget wins on the wire")
+		case anthropic.DefaultAdaptiveOnlyThinking(rung.Model):
+			return errors.New("thinking_budget is ignored by adaptive-only models (Opus 4.7+, Sonnet 5+): use effort")
+		}
+	}
+	return nil
+}
+
+func (policy *EffortPolicy) logicalProvider(provider string) string {
+	if logical, ok := policy.ProviderAliases[provider]; ok {
+		return logical
+	}
+	return provider
 }
 
 // LoadEffortPolicy reads and parses a policy file.
@@ -156,17 +269,21 @@ func loadEffortPolicyFromEnv(logger schemas.Logger) *EffortPolicy {
 		logger.Error("[Routing] effort policy %s not loaded, reasoning passes through unchanged: %v", path, err)
 		return nil
 	}
-	logger.Info("[Routing] effort policy loaded from %s: enabled=%t gate_header=%q virtual_models=%d", path, policy.Enabled, policy.GateHeader, len(policy.VirtualModels))
+	logger.Info("[Routing] effort policy loaded from %s: enabled=%t gate_header=%q virtual_models=%d", path, policy.Enabled, policy.gateHeader, len(policy.VirtualModels))
 	return policy
 }
 
-// SetEffortPolicy replaces the active policy; nil turns it off.
-func (p *RoutingPlugin) SetEffortPolicy(policy *EffortPolicy) {
+// setEffortPolicy replaces the active policy (tests only; production loads it once in Init).
+// The plugin takes ownership: the policy must not be modified afterwards.
+func (p *RoutingPlugin) setEffortPolicy(policy *EffortPolicy) {
 	p.effortPolicy.Store(policy)
 }
 
 // lookup finds the policy of a requested model, also without a "provider/" prefix.
 func (policy *EffortPolicy) lookup(requested string) (string, *EffortVirtualModel) {
+	if requested == "" {
+		return "", nil
+	}
 	if vm := policy.VirtualModels[requested]; vm != nil {
 		return requested, vm
 	}
@@ -200,14 +317,15 @@ func (vm *EffortVirtualModel) findRung(provider schemas.ModelProvider, model str
 // nativeEffort returns the effort to write on this rung and the abstract level it came from.
 //
 //   - client "ignore": Effort, else DefaultLevel. The client value is dropped.
-//   - client "translate": the level is the client effort, else DefaultLevel; the native value is
-//     Levels[level], else Effort (a fixed override for this rung), else the level itself.
+//   - client "translate": the level is the client effort when it is a known level, else
+//     DefaultLevel; the native value is Levels[level], else Effort (a fixed override for this
+//     rung), else the level itself.
 //
 // Cap then lowers this rung only.
 func (vm *EffortVirtualModel) nativeEffort(rung *EffortRung, clientEffort string) (native, level string) {
 	level = vm.DefaultLevel
 	if vm.Client == effortClientTranslate {
-		if clientEffort != "" {
+		if isEffortLevel(clientEffort) {
 			level = clientEffort
 		}
 		if mapped, ok := rung.Levels[level]; ok {
@@ -232,27 +350,31 @@ func (vm *EffortVirtualModel) nativeEffort(rung *EffortRung, clientEffort string
 
 // gateOpen reports whether the canary header allows the policy on this request.
 func (policy *EffortPolicy) gateOpen(ctx *schemas.BifrostContext) bool {
-	if policy.GateHeader == "" {
+	if policy.gateHeader == "" {
 		return true
 	}
 	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
-	switch strings.ToLower(strings.TrimSpace(headers[policy.GateHeader])) {
+	switch strings.ToLower(strings.TrimSpace(headers[policy.gateHeader])) {
 	case "", "0", "false", "off", "no":
 		return false
 	}
 	return true
 }
 
-// applyEffortPolicy is the PreLLMHook body. It returns the request to send (a clone when it
-// writes) and a short-circuit for a skipped rung. Anything it does not recognise passes through.
-func (p *RoutingPlugin) applyEffortPolicy(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit) {
+// boundedEffort shortens a client-controlled string before it is logged.
+func boundedEffort(v string) string {
+	if len(v) > maxLoggedEffortLen {
+		return v[:maxLoggedEffortLen] + "..."
+	}
+	return v
+}
+
+// applyEffortPolicy is the PreLLMHook body. It returns the request to send: a copy when it
+// writes, the incoming request otherwise. Anything it does not recognise passes through.
+func (p *RoutingPlugin) applyEffortPolicy(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *schemas.BifrostRequest {
 	policy := p.effortPolicy.Load()
 	if policy == nil || !policy.Enabled || ctx == nil || req == nil {
-		return req, nil
-	}
-	// Large-payload mode streams the body unparsed: there is no Params to rewrite.
-	if largePayload, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool); largePayload {
-		return req, nil
+		return req
 	}
 
 	var provider schemas.ModelProvider
@@ -269,75 +391,121 @@ func (p *RoutingPlugin) applyEffortPolicy(ctx *schemas.BifrostContext, req *sche
 			clientEffort = *params.Reasoning.Effort
 		}
 	default:
-		return req, nil
+		return req
 	}
 
 	requested, _ := ctx.Value(schemas.BifrostContextKeyRequestedModel).(string)
 	virtual, vm := policy.lookup(requested)
 	if vm == nil || (vm.Enabled != nil && !*vm.Enabled) || !policy.gateOpen(ctx) {
-		return req, nil
+		return req
 	}
 	rung := vm.findRung(provider, model)
 	if rung == nil {
-		return req, nil
+		return req
 	}
 
-	if rung.Skip {
-		message := fmt.Sprintf("%srung %s/%s skipped for virtual model %s", effortPolicyLogPrefix, provider, model, virtual)
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelInfo, message)
-		// AllowFallbacks stays nil, so core goes on with the next fallback.
-		return req, &schemas.LLMPluginShortCircuit{Error: &schemas.BifrostError{
-			IsBifrostError: true,
-			Type:           schemas.Ptr(EffortPolicySkipErrorType),
-			Error: &schemas.ErrorField{
-				Type:    schemas.Ptr(EffortPolicySkipErrorType),
-				Message: message,
-			},
-		}}
+	// Large-payload mode streams the body unparsed, and raw-body mode sends the caller's bytes:
+	// in both the parsed Params never reach the wire, so the policy cannot apply.
+	largePayload, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool)
+	rawBody, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool)
+	if largePayload || rawBody {
+		ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelInfo, fmt.Sprintf(
+			"%sbypassed for virtual=%s rung=%s/%s: request body is not parsed (large_payload=%t raw_body=%t)",
+			effortPolicyLogPrefix, virtual, provider, model, largePayload, rawBody))
+		return req
 	}
 
 	native, level := vm.nativeEffort(rung, clientEffort)
 	if native == "" {
-		return req, nil
+		return req
 	}
-	out := cloneWithEffort(req, native, rung.ThinkingBudget)
-	budget := "-"
-	if rung.ThinkingBudget != nil && native != effortOmit {
-		budget = fmt.Sprint(*rung.ThinkingBudget)
+	var budget *int
+	if !disablesReasoning(native) {
+		budget = rung.ThinkingBudget
+	}
+	out := cloneWithEffort(req, native, budget)
+	budgetLog := "-"
+	if budget != nil {
+		budgetLog = fmt.Sprint(*budget)
 	}
 	ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelInfo, fmt.Sprintf(
 		"%svirtual=%s rung=%s/%s client=%q level=%q effort=%q budget=%s",
-		effortPolicyLogPrefix, virtual, provider, model, clientEffort, level, native, budget))
-	return out, nil
+		effortPolicyLogPrefix, virtual, provider, model, boundedEffort(clientEffort), level, native, budgetLog))
+	return out
 }
 
-// cloneWithEffort copies the request, its inner request, Params and Reasoning, and writes the
-// effort into the copy. The incoming objects are never modified: core shares them across attempts.
-func cloneWithEffort(req *schemas.BifrostRequest, native string, budget *int) *schemas.BifrostRequest {
-	out := *req
-	var effort *string
-	var maxTokens *int
-	if native != effortOmit {
-		effort = schemas.Ptr(native)
-		if budget != nil {
-			maxTokens = schemas.Ptr(*budget)
+// conflictingExtraParams are native reasoning fields a caller may put in ExtraParams. They would
+// override (or, for Anthropic "thinking", rebuild) the reasoning the policy writes, so they are
+// removed from the attempt copy. output_config is handled separately: only its "effort" member.
+var conflictingExtraParams = []string{"thinking", "reasoning", "reasoning_effort"}
+
+// policyExtraParams returns a deep copy of extra without the native reasoning fields. The copy
+// keeps converters that delete keys (Anthropic deletes top_k, speed, ...) from touching the
+// caller's map, which core shares with every fallback attempt.
+func policyExtraParams(extra map[string]any) map[string]any {
+	if extra == nil {
+		return nil
+	}
+	out, _ := deepCopyJSONValue(extra).(map[string]any)
+	for _, key := range conflictingExtraParams {
+		delete(out, key)
+	}
+	if oc, ok := out["output_config"].(map[string]any); ok {
+		delete(oc, "effort")
+		if len(oc) == 0 {
+			delete(out, "output_config")
 		}
 	}
+	return out
+}
+
+// deepCopyJSONValue copies the JSON-shaped containers the converters can mutate: maps, slices and
+// raw JSON bytes. Other values (strings, numbers, typed structs held by pointer) are shared.
+func deepCopyJSONValue(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, val := range t {
+			out[k] = deepCopyJSONValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, val := range t {
+			out[i] = deepCopyJSONValue(val)
+		}
+		return out
+	case json.RawMessage:
+		return append(json.RawMessage(nil), t...)
+	case []byte:
+		return append([]byte(nil), t...)
+	default:
+		return v
+	}
+}
+
+// cloneWithEffort copies the request, its inner request, Params, Reasoning and ExtraParams, and
+// writes the effort into the copy. The incoming objects are never modified: core shares them
+// across attempts. "omit" removes the whole reasoning object from the copy.
+func cloneWithEffort(req *schemas.BifrostRequest, native string, budget *int) *schemas.BifrostRequest {
+	out := *req
+	omit := native == effortOmit
 	if req.ChatRequest != nil {
 		chat := *req.ChatRequest
 		params := schemas.ChatParameters{}
 		if chat.Params != nil {
 			params = *chat.Params
 		}
-		reasoning := schemas.ChatReasoning{}
-		if params.Reasoning != nil {
-			reasoning = *params.Reasoning
-		}
-		reasoning.Effort, reasoning.MaxTokens = effort, maxTokens
-		params.Reasoning = &reasoning
-		if reasoning == (schemas.ChatReasoning{}) {
-			// "omit" on a request with no other reasoning field: send no reasoning at all.
+		params.ExtraParams = policyExtraParams(params.ExtraParams)
+		if omit {
 			params.Reasoning = nil
+		} else {
+			reasoning := schemas.ChatReasoning{}
+			if params.Reasoning != nil {
+				reasoning = *params.Reasoning
+			}
+			reasoning.Effort, reasoning.MaxTokens = schemas.Ptr(native), copyIntPtr(budget)
+			params.Reasoning = &reasoning
 		}
 		chat.Params = &params
 		out.ChatRequest = &chat
@@ -348,17 +516,26 @@ func cloneWithEffort(req *schemas.BifrostRequest, native string, budget *int) *s
 		if responses.Params != nil {
 			params = *responses.Params
 		}
-		reasoning := schemas.ResponsesParametersReasoning{}
-		if params.Reasoning != nil {
-			reasoning = *params.Reasoning
-		}
-		reasoning.Effort, reasoning.MaxTokens = effort, maxTokens
-		params.Reasoning = &reasoning
-		if reasoning == (schemas.ResponsesParametersReasoning{}) {
+		params.ExtraParams = policyExtraParams(params.ExtraParams)
+		if omit {
 			params.Reasoning = nil
+		} else {
+			reasoning := schemas.ResponsesParametersReasoning{}
+			if params.Reasoning != nil {
+				reasoning = *params.Reasoning
+			}
+			reasoning.Effort, reasoning.MaxTokens = schemas.Ptr(native), copyIntPtr(budget)
+			params.Reasoning = &reasoning
 		}
 		responses.Params = &params
 		out.ResponsesRequest = &responses
 	}
 	return &out
+}
+
+func copyIntPtr(v *int) *int {
+	if v == nil {
+		return nil
+	}
+	return schemas.Ptr(*v)
 }

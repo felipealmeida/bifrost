@@ -591,8 +591,7 @@ func (p *RoutingPlugin) applyRoutingRules(ctx *schemas.BifrostContext, req *sche
 // PreLLMHook implements schemas.LLMPlugin. Core runs it on the primary and on every fallback,
 // with that rung already on the request; it applies the effort policy (effortpolicy.go).
 func (p *RoutingPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
-	req, shortCircuit := p.applyEffortPolicy(ctx, req)
-	return req, shortCircuit, nil
+	return p.applyEffortPolicy(ctx, req), nil, nil
 }
 
 // PostLLMHook stamps routing-classification telemetry onto the response.

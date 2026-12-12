@@ -2,24 +2,36 @@ package routing
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/providers/anthropic"
+	"github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/schemas"
+	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// testEffortPolicyJSON is the policy the unit and fallback tests share. "standard" has a skipped
-// rung and a capped rung; "heavy" translates the client level; "fast" omits the effort on one rung.
+// testEffortPolicyJSON is the policy the unit and fallback tests share. "standard" has a capped
+// Haiku rung with a fixed budget; "heavy" translates the client level; "fast" omits the effort on
+// one rung and turns it off on another.
 const testEffortPolicyJSON = `{
   "version": 1,
   "enabled": true,
   "gate_header": "X-AIT-Effort-Policy",
+  "provider_aliases": {"chatgpt-xdpnet": "chatgpt", "chatgpt-pessoal": "chatgpt"},
   "virtual_models": {
     "standard": {
       "client": "ignore",
@@ -27,9 +39,13 @@ const testEffortPolicyJSON = `{
       "rungs": [
         {"provider": "qwen-kv-router", "model": "ai-server1-local", "effort": "low"},
         {"provider": "anthropic", "model": "claude-sonnet-5-5", "effort": "high"},
-        {"provider": "chatgpt-xdpnet", "model": "bifrost-chatgpt-gpt-6.1-terra", "skip": true},
-        {"model": "bifrost-chatgpt-gpt-6-luna"},
-        {"provider": "anthropic", "model": "claude-haiku-4-5", "effort": "xhigh", "cap": "medium", "thinking_budget": 4096}
+        {"model": "bifrost-chatgpt-gpt-6-luna"}
+      ]
+    },
+    "budget": {
+      "rungs": [
+        {"provider": "anthropic", "model": "claude-haiku-4-5", "effort": "medium", "thinking_budget": 4096},
+        {"provider": "teamclaude-canary", "model": "claude-haiku-4-5", "effort": "xhigh", "cap": "medium"}
       ]
     },
     "heavy": {
@@ -43,9 +59,16 @@ const testEffortPolicyJSON = `{
     "fast": {
       "rungs": [
         {"provider": "anthropic", "model": "claude-haiku-4-5", "effort": "none"},
-        {"provider": "qwen-kv-router", "model": "ai-server1-local", "effort": "omit"}
+        {"provider": "qwen-kv-router", "model": "ai-server1-local", "effort": "omit"},
+        {"provider": "chatgpt-xdpnet", "model": "bifrost-chatgpt-gpt-6.1-terra", "effort": "none"}
       ]
     },
+    "qwen-off": {"rungs": [{"provider": "qwen-kv-router", "model": "ai-server1-local", "effort": "off"}]},
+    "qwen-none": {"rungs": [{"provider": "qwen-kv-router", "model": "ai-server1-local", "effort": "none"}]},
+    "omit-claude": {"rungs": [
+      {"provider": "anthropic", "model": "claude-sonnet-5-5", "effort": "omit"},
+      {"provider": "chatgpt-xdpnet", "model": "bifrost-chatgpt-gpt-6.1-terra", "effort": "omit"}
+    ]},
     "off": {"enabled": false, "rungs": [{"model": "ai-server1-local", "effort": "low"}]}
   }
 }`
@@ -58,11 +81,16 @@ func newEffortTestPlugin(t *testing.T, policyJSON string) *RoutingPlugin {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = plugin.Cleanup() })
 	if policyJSON != "" {
-		policy, err := ParseEffortPolicy([]byte(policyJSON))
-		require.NoError(t, err)
-		plugin.SetEffortPolicy(policy)
+		plugin.setEffortPolicy(mustParseEffortPolicy(t, policyJSON))
 	}
 	return plugin
+}
+
+func mustParseEffortPolicy(t *testing.T, data string) *EffortPolicy {
+	t.Helper()
+	policy, err := ParseEffortPolicy([]byte(data))
+	require.NoError(t, err)
+	return policy
 }
 
 func effortCtx(requested string, gate bool) *schemas.BifrostContext {
@@ -99,57 +127,12 @@ func chatEffort(req *schemas.BifrostRequest) string {
 	return *req.ChatRequest.Params.Reasoning.Effort
 }
 
-func TestParseEffortPolicy(t *testing.T) {
-	policy, err := ParseEffortPolicy([]byte(testEffortPolicyJSON))
+func hook(t *testing.T, plugin *RoutingPlugin, ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *schemas.BifrostRequest {
+	t.Helper()
+	out, sc, err := plugin.PreLLMHook(ctx, req)
 	require.NoError(t, err)
-	assert.True(t, policy.Enabled)
-	assert.Equal(t, "x-ait-effort-policy", policy.GateHeader, "the gate header is matched lowercased")
-	assert.Len(t, policy.VirtualModels, 4)
-
-	for name, bad := range map[string]string{
-		"not json":       `{`,
-		"version":        `{"version": 2, "enabled": true}`,
-		"unknown field":  `{"version": 1, "enabled": true, "virtual_modelz": {}}`,
-		"client":         `{"version": 1, "virtual_models": {"a": {"client": "maybe", "rungs": []}}}`,
-		"missing model":  `{"version": 1, "virtual_models": {"a": {"rungs": [{"provider": "p"}]}}}`,
-		"duplicate rung": `{"version": 1, "virtual_models": {"a": {"rungs": [{"model": "m"}, {"model": "m"}]}}}`,
-		"cap":            `{"version": 1, "virtual_models": {"a": {"rungs": [{"model": "m", "cap": "huge"}]}}}`,
-		"budget":         `{"version": 1, "virtual_models": {"a": {"rungs": [{"model": "m", "thinking_budget": 0}]}}}`,
-		"null entry":     `{"version": 1, "virtual_models": {"a": null}}`,
-	} {
-		_, err := ParseEffortPolicy([]byte(bad))
-		assert.Error(t, err, name)
-	}
-}
-
-func TestLoadEffortPolicyFromEnv(t *testing.T) {
-	dir := t.TempDir()
-	good := filepath.Join(dir, "good.json")
-	require.NoError(t, os.WriteFile(good, []byte(testEffortPolicyJSON), 0o600))
-	bad := filepath.Join(dir, "bad.json")
-	require.NoError(t, os.WriteFile(bad, []byte(`{"version": 1, "enabled": tru`), 0o600))
-
-	t.Setenv(EffortPolicyEnvVar, "")
-	assert.Nil(t, loadEffortPolicyFromEnv(rules.NewMockLogger()), "no variable: feature off")
-
-	t.Setenv(EffortPolicyEnvVar, good)
-	assert.NotNil(t, loadEffortPolicyFromEnv(rules.NewMockLogger()))
-
-	for _, path := range []string{bad, filepath.Join(dir, "missing.json")} {
-		t.Setenv(EffortPolicyEnvVar, path)
-		logger := &countingLogger{MockLogger: rules.NewMockLogger()}
-		assert.Nil(t, loadEffortPolicyFromEnv(logger), "a bad file is pass-through, not a crash")
-		assert.Equal(t, 1, logger.errors, "a bad file is one log line")
-	}
-
-	// The plugin itself still starts with a bad file and passes requests through.
-	t.Setenv(EffortPolicyEnvVar, bad)
-	plugin := newEffortTestPlugin(t, "")
-	req := chatReq("qwen-kv-router", "ai-server1-local", schemas.Ptr("high"))
-	out, sc, err := plugin.PreLLMHook(effortCtx("standard", true), req)
-	require.NoError(t, err)
-	assert.Nil(t, sc)
-	assert.Same(t, req, out)
+	require.Nil(t, sc, "the effort policy never short-circuits")
+	return out
 }
 
 type countingLogger struct {
@@ -161,6 +144,115 @@ func (l *countingLogger) Error(format string, args ...interface{}) {
 	l.errors++
 	l.MockLogger.Error(format, args...)
 }
+
+// --- parsing and validation (review B1, S1, S3, S5) ---
+
+func TestParseEffortPolicy(t *testing.T) {
+	policy := mustParseEffortPolicy(t, testEffortPolicyJSON)
+	assert.True(t, policy.Enabled)
+	assert.Equal(t, "x-ait-effort-policy", policy.gateHeader, "the gate header is matched lowercased")
+	assert.Len(t, policy.VirtualModels, 8)
+
+	noGate := mustParseEffortPolicy(t, `{"version": 1, "enabled": true, "virtual_models": {}}`)
+	assert.Empty(t, noGate.gateHeader, "an absent gate_header means no gate")
+}
+
+func TestParseEffortPolicyRejects(t *testing.T) {
+	vm := func(rungs string) string {
+		return `{"version": 1, "enabled": true, "virtual_models": {"a": {"rungs": [` + rungs + `]}}}`
+	}
+	for name, bad := range map[string]string{
+		"not json":                  `{`,
+		"trailing object":           `{"version": 1, "enabled": true, "virtual_models": {}} {"version": 1}`,
+		"trailing garbage":          `{"version": 1, "enabled": true, "virtual_models": {}} x`,
+		"version":                   `{"version": 2, "enabled": true}`,
+		"unknown field":             `{"version": 1, "enabled": true, "virtual_modelz": {}}`,
+		"blank gate header":         `{"version": 1, "enabled": true, "gate_header": "  ", "virtual_models": {}}`,
+		"empty gate header":         `{"version": 1, "enabled": true, "gate_header": "", "virtual_models": {}}`,
+		"gate header with space":    `{"version": 1, "enabled": true, "gate_header": "x ait", "virtual_models": {}}`,
+		"empty virtual model name":  `{"version": 1, "virtual_models": {"": {"rungs": []}}}`,
+		"blank virtual model name":  `{"version": 1, "virtual_models": {"  ": {"rungs": []}}}`,
+		"padded virtual model name": `{"version": 1, "virtual_models": {" a": {"rungs": []}}}`,
+		"slash in virtual model":    `{"version": 1, "virtual_models": {"router/a": {"rungs": []}}}`,
+		"null entry":                `{"version": 1, "virtual_models": {"a": null}}`,
+		"client":                    `{"version": 1, "virtual_models": {"a": {"client": "maybe", "rungs": []}}}`,
+		"default level typo":        `{"version": 1, "virtual_models": {"a": {"default_level": "hgh", "rungs": []}}}`,
+		"translate default omit":    `{"version": 1, "virtual_models": {"a": {"client": "translate", "default_level": "omit", "rungs": []}}}`,
+		"blank provider alias":      `{"version": 1, "provider_aliases": {"x": " "}, "virtual_models": {}}`,
+		"missing model":             vm(`{"provider": "p"}`),
+		"padded model":              vm(`{"model": "m "}`),
+		"duplicate rung":            vm(`{"model": "m"}, {"model": "m"}`),
+		"effort typo":               vm(`{"model": "m", "effort": "hgh"}`),
+		"levels client typo":        vm(`{"model": "m", "levels": {"hgh": "low"}}`),
+		"levels effort typo":        vm(`{"model": "m", "levels": {"high": "lw"}}`),
+		"levels client omit":        vm(`{"model": "m", "levels": {"omit": "low"}}`),
+		"cap typo":                  vm(`{"model": "m", "cap": "huge"}`),
+		"cap omit":                  vm(`{"model": "m", "cap": "omit"}`),
+		"skip true":                 vm(`{"model": "m", "skip": true}`),
+		"skip false":                vm(`{"model": "m", "skip": false}`),
+		"budget below minimum":      vm(`{"model": "claude-haiku-4-5", "effort": "low", "thinking_budget": 1023}`),
+		"budget only":               vm(`{"model": "claude-haiku-4-5", "thinking_budget": 4096}`),
+		"budget with none":          vm(`{"model": "claude-haiku-4-5", "effort": "none", "thinking_budget": 4096}`),
+		"budget with omit":          vm(`{"model": "claude-haiku-4-5", "effort": "omit", "thinking_budget": 4096}`),
+		"budget with cap":           vm(`{"model": "claude-haiku-4-5", "effort": "low", "cap": "low", "thinking_budget": 4096}`),
+		"budget with levels":        vm(`{"model": "claude-haiku-4-5", "effort": "low", "levels": {"high": "low"}, "thinking_budget": 4096}`),
+		"budget on adaptive model":  vm(`{"model": "claude-sonnet-5-5", "effort": "low", "thinking_budget": 4096}`),
+		"two models one provider":   vm(`{"provider": "anthropic", "model": "claude-opus-5-5"}, {"provider": "anthropic", "model": "claude-sonnet-5-5"}`),
+		"two models aliased accounts": `{"version": 1, "provider_aliases": {"cx": "chatgpt", "cp": "chatgpt"}, "virtual_models": {"a": {"rungs": [
+		  {"provider": "cx", "model": "terra"}, {"provider": "cp", "model": "luna"}]}}}`,
+	} {
+		_, err := ParseEffortPolicy([]byte(bad))
+		assert.Error(t, err, name)
+	}
+
+	_, err := ParseEffortPolicy([]byte(vm(`{"model": "m", "skip": true}`)))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not supported", "skip is rejected with a clear message")
+
+	// The same model on two accounts of one logical provider is allowed.
+	_, err = ParseEffortPolicy([]byte(`{"version": 1, "provider_aliases": {"cx": "chatgpt", "cp": "chatgpt"}, "virtual_models": {"a": {"rungs": [
+	  {"provider": "cx", "model": "terra"}, {"provider": "cp", "model": "terra"}]}}}`))
+	assert.NoError(t, err)
+}
+
+func TestLoadEffortPolicyFromEnv(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.json")
+	require.NoError(t, os.WriteFile(good, []byte(testEffortPolicyJSON), 0o600))
+	bad := filepath.Join(dir, "bad.json")
+	require.NoError(t, os.WriteFile(bad, []byte(`{"version": 1, "enabled": tru`), 0o600))
+	// One bad rung among good ones disables the whole policy.
+	oneBadRung := filepath.Join(dir, "one-bad-rung.json")
+	require.NoError(t, os.WriteFile(oneBadRung, []byte(strings.Replace(testEffortPolicyJSON, `"effort": "low"}`, `"effort": "lo"}`, 1)), 0o600))
+
+	t.Setenv(EffortPolicyEnvVar, "")
+	assert.Nil(t, loadEffortPolicyFromEnv(rules.NewMockLogger()), "no variable: feature off")
+
+	t.Setenv(EffortPolicyEnvVar, good)
+	assert.NotNil(t, loadEffortPolicyFromEnv(rules.NewMockLogger()))
+
+	for _, path := range []string{bad, oneBadRung, filepath.Join(dir, "missing.json")} {
+		t.Setenv(EffortPolicyEnvVar, path)
+		logger := &countingLogger{MockLogger: rules.NewMockLogger()}
+		assert.Nil(t, loadEffortPolicyFromEnv(logger), "a bad file is pass-through, not a crash: %s", path)
+		assert.Equal(t, 1, logger.errors, "a bad file is one log line: %s", path)
+	}
+
+	// The plugin itself still starts with a bad file and passes requests through.
+	t.Setenv(EffortPolicyEnvVar, oneBadRung)
+	plugin := newEffortTestPlugin(t, "")
+	req := chatReq("qwen-kv-router", "ai-server1-local", schemas.Ptr("high"))
+	assert.Same(t, req, hook(t, plugin, effortCtx("standard", true), req))
+}
+
+// TestEffortPolicyExampleFileParses keeps docs/effort-policy.example.json valid.
+func TestEffortPolicyExampleFileParses(t *testing.T) {
+	policy, err := LoadEffortPolicy(filepath.Join("..", "..", "docs", "effort-policy.example.json"))
+	require.NoError(t, err)
+	assert.Len(t, policy.VirtualModels, 3)
+}
+
+// --- resolution ---
 
 func TestEffortPolicyResolution(t *testing.T) {
 	plugin := newEffortTestPlugin(t, testEffortPolicyJSON)
@@ -181,15 +273,18 @@ func TestEffortPolicyResolution(t *testing.T) {
 		{name: "ignore drops client effort", requested: "standard", gate: true, provider: "qwen-kv-router", model: "ai-server1-local", client: high, want: "low"},
 		{name: "explicit default when client sends nothing", requested: "standard", gate: true, provider: "anthropic", model: "claude-sonnet-5-5", want: "high"},
 		{name: "rung without effort uses default_level, any provider", requested: "standard", gate: true, provider: "chatgpt-pessoal", model: "bifrost-chatgpt-gpt-6-luna", want: "medium"},
-		{name: "cap lowers only that rung, budget set", requested: "standard", gate: true, provider: "anthropic", model: "claude-haiku-4-5", want: "medium", budget: schemas.Ptr(4096)},
+		{name: "fixed budget", requested: "budget", gate: true, provider: "anthropic", model: "claude-haiku-4-5", want: "medium", budget: schemas.Ptr(4096)},
+		{name: "cap lowers only that rung, no budget", requested: "budget", gate: true, provider: "teamclaude-canary", model: "claude-haiku-4-5", want: "medium"},
 		{name: "twins share the policy (provider-prefixed requested model)", requested: "router/standard", gate: true, provider: "qwen-kv-router", model: "ai-server1-local", want: "low"},
 		{name: "translate uses client level", requested: "heavy", gate: true, provider: "anthropic", model: "claude-opus-5-5", client: xhigh, want: "xhigh"},
 		{name: "translate maps client level per rung", requested: "heavy", gate: true, provider: "chatgpt-xdpnet", model: "bifrost-chatgpt-gpt-6.2-astra", client: xhigh, want: "high"},
 		{name: "translate default level when client sends nothing", requested: "heavy", gate: true, provider: "chatgpt-xdpnet", model: "bifrost-chatgpt-gpt-6.2-astra", want: "medium"},
+		{name: "translate ignores an unknown client value", requested: "heavy", gate: true, provider: "anthropic", model: "claude-opus-5-5", client: schemas.Ptr("bogus"), want: "high"},
 		{name: "none is written as none", requested: "fast", gate: true, provider: "anthropic", model: "claude-haiku-4-5", client: high, want: "none"},
-		{name: "omit removes the reasoning field", requested: "fast", gate: true, provider: "qwen-kv-router", model: "ai-server1-local", client: high, want: "<unset>"},
+		{name: "omit removes the reasoning object", requested: "fast", gate: true, provider: "qwen-kv-router", model: "ai-server1-local", client: high, want: "<unset>"},
 		{name: "gate header missing: pass-through", requested: "standard", gate: false, provider: "qwen-kv-router", model: "ai-server1-local", client: high, same: true},
 		{name: "unknown virtual model: pass-through", requested: "writing", gate: true, provider: "qwen-kv-router", model: "ai-server1-local", client: high, same: true},
+		{name: "missing requested model: pass-through", requested: "", gate: true, provider: "qwen-kv-router", model: "ai-server1-local", client: high, same: true},
 		{name: "unknown rung: pass-through", requested: "standard", gate: true, provider: "anthropic", model: "claude-opus-5-5", client: high, same: true},
 		{name: "virtual model disabled: pass-through", requested: "off", gate: true, provider: "qwen-kv-router", model: "ai-server1-local", client: high, same: true},
 	}
@@ -197,9 +292,7 @@ func TestEffortPolicyResolution(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := chatReq(tc.provider, tc.model, tc.client)
 			ctx := effortCtx(tc.requested, tc.gate)
-			out, sc, err := plugin.PreLLMHook(ctx, req)
-			require.NoError(t, err)
-			require.Nil(t, sc)
+			out := hook(t, plugin, ctx, req)
 			if tc.same {
 				assert.Same(t, req, out)
 				return
@@ -211,25 +304,23 @@ func TestEffortPolicyResolution(t *testing.T) {
 			if tc.budget != nil {
 				require.NotNil(t, out.ChatRequest.Params.Reasoning.MaxTokens)
 				assert.Equal(t, *tc.budget, *out.ChatRequest.Params.Reasoning.MaxTokens)
+			} else if out.ChatRequest.Params.Reasoning != nil {
+				assert.Nil(t, out.ChatRequest.Params.Reasoning.MaxTokens)
 			}
 			logs := ctx.GetRoutingEngineLogs()
-			require.NotEmpty(t, logs)
-			assert.Contains(t, logs[len(logs)-1].Message, "effort-policy: ")
+			require.Len(t, logs, 1, "one log line per matched attempt")
+			assert.Contains(t, logs[0].Message, "effort-policy: ")
 		})
 	}
 }
 
-func TestEffortPolicySkipRung(t *testing.T) {
+func TestEffortPolicyLogBoundsClientEffort(t *testing.T) {
 	plugin := newEffortTestPlugin(t, testEffortPolicyJSON)
-	req := chatReq("chatgpt-xdpnet", "bifrost-chatgpt-gpt-6.1-terra", nil)
-	out, sc, err := plugin.PreLLMHook(effortCtx("standard", true), req)
-	require.NoError(t, err)
-	assert.Same(t, req, out)
-	require.NotNil(t, sc)
-	require.NotNil(t, sc.Error)
-	assert.Nil(t, sc.Error.AllowFallbacks, "nil AllowFallbacks lets core try the next rung")
-	assert.Equal(t, EffortPolicySkipErrorType, *sc.Error.Error.Type)
-	assert.True(t, strings.HasPrefix(sc.Error.Error.Message, "effort-policy: "))
+	ctx := effortCtx("standard", true)
+	hook(t, plugin, ctx, chatReq("qwen-kv-router", "ai-server1-local", schemas.Ptr(strings.Repeat("x", 5000))))
+	logs := ctx.GetRoutingEngineLogs()
+	require.Len(t, logs, 1)
+	assert.Less(t, len(logs[0].Message), 300)
 }
 
 func TestEffortPolicyDisabledAndNil(t *testing.T) {
@@ -239,50 +330,38 @@ func TestEffortPolicyDisabledAndNil(t *testing.T) {
 		"no policy":     newEffortTestPlugin(t, ""),
 	} {
 		req := chatReq("qwen-kv-router", "ai-server1-local", schemas.Ptr("high"))
-		out, sc, err := plugin.PreLLMHook(effortCtx("standard", true), req)
-		require.NoError(t, err, name)
-		assert.Nil(t, sc, name)
-		assert.Same(t, req, out, name)
+		assert.Same(t, req, hook(t, plugin, effortCtx("standard", true), req), name)
 	}
 }
 
-func TestEffortPolicyResponsesRequest(t *testing.T) {
+// TestEffortPolicyBypassesUnparsedBodies covers large-payload mode and raw-body mode (review S2):
+// the parsed Params never reach the wire there, so the request is left alone and the log says the
+// policy was bypassed instead of claiming an effort was applied.
+func TestEffortPolicyBypassesUnparsedBodies(t *testing.T) {
 	plugin := newEffortTestPlugin(t, testEffortPolicyJSON)
-	original := &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high"), Summary: schemas.Ptr("auto")}
-	req := &schemas.BifrostRequest{
-		RequestType: schemas.ResponsesRequest,
-		ResponsesRequest: &schemas.BifrostResponsesRequest{
-			Provider: "qwen-kv-router", Model: "ai-server1-local",
-			Params: &schemas.ResponsesParameters{Reasoning: original},
-		},
+	for _, key := range []schemas.BifrostContextKey{schemas.BifrostContextKeyLargePayloadMode, schemas.BifrostContextKeyUseRawRequestBody} {
+		ctx := effortCtx("standard", true)
+		ctx.SetValue(key, true)
+		req := chatReq("qwen-kv-router", "ai-server1-local", schemas.Ptr("high"))
+		assert.Same(t, req, hook(t, plugin, ctx, req), string(key))
+		logs := ctx.GetRoutingEngineLogs()
+		require.Len(t, logs, 1, string(key))
+		assert.Contains(t, logs[0].Message, "bypassed")
+		assert.NotContains(t, logs[0].Message, "effort=")
 	}
-	out, sc, err := plugin.PreLLMHook(effortCtx("standard", true), req)
-	require.NoError(t, err)
-	require.Nil(t, sc)
-	assert.Equal(t, "low", *out.ResponsesRequest.Params.Reasoning.Effort)
-	assert.Equal(t, "auto", *out.ResponsesRequest.Params.Reasoning.Summary, "other reasoning fields are kept")
-	assert.Equal(t, "high", *original.Effort, "the incoming Responses reasoning is not modified")
 }
 
-func TestEffortPolicyLargePayloadPassesThrough(t *testing.T) {
-	plugin := newEffortTestPlugin(t, testEffortPolicyJSON)
-	ctx := effortCtx("standard", true)
-	ctx.SetValue(schemas.BifrostContextKeyLargePayloadMode, true)
-	req := chatReq("qwen-kv-router", "ai-server1-local", schemas.Ptr("high"))
-	out, sc, err := plugin.PreLLMHook(ctx, req)
-	require.NoError(t, err)
-	assert.Nil(t, sc)
-	assert.Same(t, req, out)
-}
+// --- isolation between attempts (review B2) ---
 
 // TestEffortPolicyCloneIsolation reproduces how core builds attempts: prepareFallbackRequest copies
-// the outer request and the inner ChatRequest, so Params and Params.Reasoning are shared by the
-// primary and every fallback. The hook must never write into them.
+// the outer request and the inner ChatRequest, so Params, Reasoning and ExtraParams are shared by
+// the primary and every fallback. The hook must never write into them.
 func TestEffortPolicyCloneIsolation(t *testing.T) {
 	plugin := newEffortTestPlugin(t, testEffortPolicyJSON)
 	ctx := effortCtx("standard", true)
 
 	primary := chatReq("qwen-kv-router", "ai-server1-local", schemas.Ptr("xhigh"))
+	primary.ChatRequest.Params.ExtraParams = map[string]any{"top_k": 40, "metadata": map[string]any{"tags": []any{"a"}}}
 	sharedParams := primary.ChatRequest.Params
 	sharedReasoning := sharedParams.Reasoning
 
@@ -294,12 +373,12 @@ func TestEffortPolicyCloneIsolation(t *testing.T) {
 		return &copied
 	}
 
-	outPrimary, _, _ := plugin.PreLLMHook(ctx, primary)
+	outPrimary := hook(t, plugin, ctx, primary)
 	fb1 := fallbackLike("anthropic", "claude-sonnet-5-5")
 	require.Same(t, sharedReasoning, fb1.ChatRequest.Params.Reasoning, "precondition: core shares Reasoning")
-	outFb1, _, _ := plugin.PreLLMHook(ctx, fb1)
+	outFb1 := hook(t, plugin, ctx, fb1)
 	fb2 := fallbackLike("chatgpt-pessoal", "bifrost-chatgpt-gpt-6-luna")
-	outFb2, _, _ := plugin.PreLLMHook(ctx, fb2)
+	outFb2 := hook(t, plugin, ctx, fb2)
 
 	assert.Equal(t, "low", chatEffort(outPrimary))
 	assert.Equal(t, "high", chatEffort(outFb1))
@@ -312,11 +391,693 @@ func TestEffortPolicyCloneIsolation(t *testing.T) {
 	assert.NotSame(t, outFb1.ChatRequest.Params, outFb2.ChatRequest.Params)
 	assert.Equal(t, 16000, *outFb1.ChatRequest.Params.MaxCompletionTokens, "other params are copied")
 	assert.Equal(t, "claude-sonnet-5-5", outFb1.ChatRequest.Model)
+
+	// Nested ExtraParams containers are copies too.
+	outFb1.ChatRequest.Params.ExtraParams["metadata"].(map[string]any)["tags"].([]any)[0] = "changed"
+	assert.Equal(t, "a", sharedParams.ExtraParams["metadata"].(map[string]any)["tags"].([]any)[0])
 }
 
-// TestEffortPolicyExampleFileParses keeps docs/effort-policy.example.json valid.
-func TestEffortPolicyExampleFileParses(t *testing.T) {
-	policy, err := LoadEffortPolicy(filepath.Join("..", "..", "docs", "effort-policy.example.json"))
+// TestEffortPolicyExtraParamsSurviveAnthropicAttempt is the review B2 regression: the Anthropic
+// converter aliases ExtraParams and deletes top_k from it. Without a copy, the caller's map loses
+// top_k and the next fallback converts a different request.
+func TestEffortPolicyExtraParamsSurviveAnthropicAttempt(t *testing.T) {
+	plugin := newEffortTestPlugin(t, testEffortPolicyJSON)
+	ctx := effortCtx("budget", true)
+	caller := chatReq("anthropic", "claude-haiku-4-5", nil)
+	caller.ChatRequest.Params.ExtraParams = map[string]any{"top_k": 40, "speed": "standard"}
+
+	attempt := hook(t, plugin, ctx, caller)
+	body := anthropicBody(t, attempt.ChatRequest)
+	assert.EqualValues(t, 40, body["top_k"], "haiku accepts top_k")
+
+	assert.Equal(t, map[string]any{"top_k": 40, "speed": "standard"}, caller.ChatRequest.Params.ExtraParams,
+		"the caller's ExtraParams are untouched after the Anthropic conversion")
+	fallback := *caller
+	inner := *caller.ChatRequest
+	inner.Provider, inner.Model = "teamclaude-canary", "claude-haiku-4-5"
+	fallback.ChatRequest = &inner
+	again := anthropicBody(t, hook(t, plugin, ctx, &fallback).ChatRequest)
+	assert.EqualValues(t, 40, again["top_k"], "the next attempt sees the same top_k")
+}
+
+// --- omit (review B3) ---
+
+func TestEffortPolicyOmitStripsNativeReasoning(t *testing.T) {
+	plugin := newEffortTestPlugin(t, testEffortPolicyJSON)
+
+	t.Run("anthropic chat", func(t *testing.T) {
+		caller := chatReq("anthropic", "claude-sonnet-5-5", nil)
+		caller.ChatRequest.Params.Reasoning = &schemas.ChatReasoning{Effort: schemas.Ptr("high"), Type: schemas.Ptr("between_tools"), Display: schemas.Ptr("summarized")}
+		caller.ChatRequest.Params.ExtraParams = map[string]any{
+			"thinking":      map[string]any{"type": "adaptive"},
+			"output_config": map[string]any{"effort": "max", "task_budget": map[string]any{"total": 1000}},
+		}
+		out := hook(t, plugin, effortCtx("omit-claude", true), caller)
+		assert.Nil(t, out.ChatRequest.Params.Reasoning)
+		body := anthropicBody(t, out.ChatRequest)
+		assert.NotContains(t, body, "thinking", "no thinking rebuilt from ExtraParams or between_tools")
+		if oc, ok := body["output_config"].(map[string]any); ok {
+			assert.NotContains(t, oc, "effort")
+		}
+		assert.Equal(t, map[string]any{"total": 1000}, out.ChatRequest.Params.ExtraParams["output_config"].(map[string]any)["task_budget"],
+			"unrelated output_config members are kept")
+		assert.Equal(t, "between_tools", *caller.ChatRequest.Params.Reasoning.Type, "caller unchanged")
+		assert.Contains(t, caller.ChatRequest.Params.ExtraParams, "thinking", "caller unchanged")
+	})
+
+	t.Run("openai chat", func(t *testing.T) {
+		caller := chatReq("chatgpt-xdpnet", "bifrost-chatgpt-gpt-6.1-terra", schemas.Ptr("high"))
+		caller.ChatRequest.Params.ExtraParams = map[string]any{"reasoning_effort": "high", "user_tag": "x"}
+		body := customOpenAIBody(t, hook(t, plugin, effortCtx("omit-claude", true), caller).ChatRequest)
+		assert.NotContains(t, body, "reasoning_effort")
+		assert.NotContains(t, body, "reasoning")
+	})
+
+	t.Run("openai responses", func(t *testing.T) {
+		caller := responsesReq("chatgpt-xdpnet", "bifrost-chatgpt-gpt-6.1-terra", &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high"), Summary: schemas.Ptr("auto")})
+		body := openAIResponsesBody(t, hook(t, plugin, effortCtx("omit-claude", true), caller).ResponsesRequest)
+		reasoning, present := body["reasoning"]
+		assert.True(t, !present || reasoning == nil, "no reasoning object (summary dropped too): %v", reasoning)
+	})
+}
+
+// --- request shape through the converters (no HTTP) ---
+
+func anthropicBody(t *testing.T, req *schemas.BifrostChatRequest) map[string]any {
+	t.Helper()
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	defer cancel()
+	converted, err := anthropic.ToAnthropicChatRequest(ctx, req)
 	require.NoError(t, err)
-	assert.Len(t, policy.VirtualModels, 3)
+	raw, err := json.Marshal(converted)
+	require.NoError(t, err)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(raw, &body))
+	return body
+}
+
+func customOpenAICtx() (*schemas.BifrostContext, context.CancelFunc) {
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
+	// qwen-kv-router and the chatgpt-* providers are custom providers on an OpenAI base. Core
+	// stamps them exactly like this per attempt (bifrost.go: IsCustomProvider = !IsStandardProvider(base),
+	// and base openai is standard), so the converter takes the generic OpenAI-compatible branch,
+	// which normalizes the effort against the model name.
+	ctx.SetValue(schemas.BifrostContextKeyIsCustomProvider, false)
+	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.OpenAI)
+	return ctx, cancel
+}
+
+func customOpenAIBody(t *testing.T, req *schemas.BifrostChatRequest) map[string]any {
+	t.Helper()
+	ctx, cancel := customOpenAICtx()
+	defer cancel()
+	converted := openai.ToOpenAIChatRequest(ctx, req)
+	require.NotNil(t, converted)
+	raw, err := json.Marshal(converted)
+	require.NoError(t, err)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(raw, &body))
+	return body
+}
+
+func responsesReq(provider schemas.ModelProvider, model string, reasoning *schemas.ResponsesParametersReasoning) *schemas.BifrostRequest {
+	return &schemas.BifrostRequest{
+		RequestType: schemas.ResponsesRequest,
+		ResponsesRequest: &schemas.BifrostResponsesRequest{
+			Provider: provider,
+			Model:    model,
+			Input: []schemas.ResponsesMessage{{
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+			}},
+			Params: &schemas.ResponsesParameters{Reasoning: reasoning},
+		},
+	}
+}
+
+func openAIResponsesBody(t *testing.T, req *schemas.BifrostResponsesRequest) map[string]any {
+	t.Helper()
+	ctx, cancel := customOpenAICtx()
+	defer cancel()
+	converted := openai.ToOpenAIResponsesRequest(ctx, req)
+	require.NotNil(t, converted)
+	raw, err := json.Marshal(converted)
+	require.NoError(t, err)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(raw, &body))
+	return body
+}
+
+func hookChat(t *testing.T, requested string, provider schemas.ModelProvider, model string, client *string) *schemas.BifrostChatRequest {
+	t.Helper()
+	plugin := newEffortTestPlugin(t, testEffortPolicyJSON)
+	return hook(t, plugin, effortCtx(requested, true), chatReq(provider, model, client)).ChatRequest
+}
+
+func TestEffortPolicyAnthropicRequestShape(t *testing.T) {
+	t.Run("sonnet 5.5 adaptive with output_config.effort", func(t *testing.T) {
+		body := anthropicBody(t, hookChat(t, "standard", schemas.Anthropic, "claude-sonnet-5-5", schemas.Ptr("low")))
+		assert.Equal(t, map[string]any{"type": "adaptive", "display": "summarized"}, body["thinking"])
+		assert.Equal(t, "high", body["output_config"].(map[string]any)["effort"])
+	})
+	t.Run("opus 5.5 translate xhigh", func(t *testing.T) {
+		body := anthropicBody(t, hookChat(t, "heavy", schemas.Anthropic, "claude-opus-5-5", schemas.Ptr("xhigh")))
+		assert.Equal(t, "adaptive", body["thinking"].(map[string]any)["type"])
+		assert.Equal(t, "xhigh", body["output_config"].(map[string]any)["effort"])
+	})
+	// Review S1: real token counts with and without a fixed budget.
+	t.Run("haiku fixed budget is sent as budget_tokens", func(t *testing.T) {
+		body := anthropicBody(t, hookChat(t, "budget", schemas.Anthropic, "claude-haiku-4-5", nil))
+		thinking := body["thinking"].(map[string]any)
+		assert.Equal(t, "enabled", thinking["type"])
+		assert.EqualValues(t, 4096, thinking["budget_tokens"])
+		assert.Nil(t, body["output_config"], "haiku takes no effort parameter")
+	})
+	t.Run("haiku capped medium without budget derives budget from max_tokens", func(t *testing.T) {
+		body := anthropicBody(t, hookChat(t, "budget", "teamclaude-canary", "claude-haiku-4-5", schemas.Ptr("max")))
+		thinking := body["thinking"].(map[string]any)
+		assert.Equal(t, "enabled", thinking["type"])
+		// GetBudgetTokensFromReasoningEffort("medium", 1024, 16000) = 1024 + 0.425*(16000-1024).
+		assert.EqualValues(t, 1024+6364, thinking["budget_tokens"])
+	})
+	t.Run("haiku none disables thinking", func(t *testing.T) {
+		body := anthropicBody(t, hookChat(t, "fast", schemas.Anthropic, "claude-haiku-4-5", schemas.Ptr("high")))
+		assert.Equal(t, map[string]any{"type": "disabled"}, body["thinking"])
+	})
+}
+
+// TestEffortPolicyOpenAIRequestShape covers the OpenAI-compatible chat wire (qwen-kv-router and
+// the ChatGPT LiteLLM groups). Review S4: Qwen off/none are asserted explicitly.
+func TestEffortPolicyOpenAIRequestShape(t *testing.T) {
+	cases := []struct {
+		name, requested string
+		provider        schemas.ModelProvider
+		model           string
+		client          *string
+		want            any // nil = field absent
+	}{
+		{"qwen low", "standard", "qwen-kv-router", "ai-server1-local", schemas.Ptr("xhigh"), "low"},
+		{"qwen off is sent as off", "qwen-off", "qwen-kv-router", "ai-server1-local", schemas.Ptr("high"), "off"},
+		{"qwen none is sent as none", "qwen-none", "qwen-kv-router", "ai-server1-local", schemas.Ptr("high"), "none"},
+		{"qwen omit sends no reasoning_effort", "fast", "qwen-kv-router", "ai-server1-local", schemas.Ptr("xhigh"), nil},
+		{"luna default medium", "standard", "chatgpt-xdpnet", "bifrost-chatgpt-gpt-6-luna", nil, "medium"},
+		{"astra translate high to medium", "heavy", "chatgpt-xdpnet", "bifrost-chatgpt-gpt-6.2-astra", schemas.Ptr("high"), "medium"},
+		// Core normalizes "none" for any "gpt-6" name except gpt-6-sol/gpt-6-luna
+		// (core/providers/openai/utils.go defaultCanDisableReasoning), so Terra "none" leaves
+		// Bifrost as "low". Pinned here; docs/effort-policy.md tells policy authors.
+		{"terra none is normalized to low by core", "fast", "chatgpt-xdpnet", "bifrost-chatgpt-gpt-6.1-terra", nil, "low"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := customOpenAIBody(t, hookChat(t, tc.requested, tc.provider, tc.model, tc.client))
+			if tc.want == nil {
+				assert.NotContains(t, body, "reasoning_effort")
+			} else {
+				assert.Equal(t, tc.want, body["reasoning_effort"])
+			}
+			assert.NotContains(t, body, "reasoning", "the neutral object never reaches the chat wire")
+		})
+	}
+}
+
+// TestEffortPolicyOpenAIResponsesRequestShape covers the Responses wire with the deployed model
+// aliases (review S4). The converter normalizes "none" to a positive level for models it thinks
+// always reason (core/providers/openai/utils.go defaultCanDisableReasoning: any "gpt-6" name except
+// "gpt-6-sol"/"gpt-6-luna"). So "bifrost-chatgpt-gpt-6.1-terra" + "none" leaves Bifrost as "low",
+// while "bifrost-chatgpt-gpt-6-luna" keeps "none"; the Chat wire does the same (see
+// TestEffortPolicyOpenAIRequestShape). This pins the current behaviour; a catalog override
+// (supports_reasoning_disable for the terra alias) would be needed to send "none".
+func TestEffortPolicyOpenAIResponsesRequestShape(t *testing.T) {
+	policy := `{"version": 1, "enabled": true, "virtual_models": {"r": {"rungs": [
+	  {"model": "bifrost-chatgpt-gpt-6.1-terra", "effort": "none"},
+	  {"model": "bifrost-chatgpt-gpt-6-luna", "effort": "none"},
+	  {"model": "bifrost-chatgpt-gpt-6.2-astra", "effort": "xhigh"},
+	  {"model": "bifrost-chatgpt-gpt-6.2-sol", "effort": "max"},
+	  {"model": "bifrost-chatgpt-gpt-6.1-terra-low", "effort": "low"}]}}}`
+	plugin := newEffortTestPlugin(t, policy)
+	for _, tc := range []struct{ model, want string }{
+		{"bifrost-chatgpt-gpt-6.1-terra", "low"}, // "none" normalized by the converter, see above
+		{"bifrost-chatgpt-gpt-6-luna", "none"},
+		{"bifrost-chatgpt-gpt-6.2-astra", "xhigh"},
+		{"bifrost-chatgpt-gpt-6.2-sol", "max"},
+		{"bifrost-chatgpt-gpt-6.1-terra-low", "low"},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s stream=%t", tc.model, stream), func(t *testing.T) {
+				caller := responsesReq("chatgpt-xdpnet", tc.model, &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("high"), Summary: schemas.Ptr("auto")})
+				if stream {
+					caller.RequestType = schemas.ResponsesStreamRequest
+				}
+				out := hook(t, plugin, effortCtx("r", true), caller)
+				body := openAIResponsesBody(t, out.ResponsesRequest)
+				reasoning := body["reasoning"].(map[string]any)
+				assert.Equal(t, tc.want, reasoning["effort"])
+				assert.Equal(t, "auto", reasoning["summary"], "other reasoning fields are kept")
+				assert.Equal(t, "high", *caller.ResponsesRequest.Params.Reasoning.Effort, "the caller's reasoning is not modified")
+			})
+		}
+	}
+}
+
+// TestEffortPolicyLiteLLMChatGPTTable documents what each GPT rung finally receives after LiteLLM
+// (ai-terminal-config litellm/chatgpt_instructions.py translate_effort, read offline, no call):
+// CODEX_EFFORT maps minimal->low and keeps low..max; "none" is kept only for models not in
+// NO_NONE_EFFORT (astra, sol 6.2), which get no effort at all (model default). The table mirrors
+// that logic so a policy author sees the end result; it is a copy, not an import.
+func TestEffortPolicyLiteLLMChatGPTTable(t *testing.T) {
+	codex := map[string]string{"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
+	noNone := []string{"gpt-6.2-astra", "gpt-6.2-sol"}
+	litellm := func(upstreamModel, effort string) string {
+		out, ok := codex[effort]
+		if effort == "none" {
+			ok = true
+			out = "none"
+			for _, m := range noNone {
+				if strings.Contains(upstreamModel, m) {
+					return "<model default>"
+				}
+			}
+		}
+		if !ok {
+			return "<model default>"
+		}
+		return out
+	}
+	table := []struct{ upstream, effort, want string }{
+		{"chatgpt/gpt-6.1-terra", "none", "none"},
+		{"chatgpt/gpt-6-luna", "none", "none"},
+		{"chatgpt/gpt-6.2-astra", "none", "<model default>"},
+		{"chatgpt/gpt-6.2-sol", "none", "<model default>"},
+		{"chatgpt/gpt-6.2-sol", "minimal", "low"},
+		{"chatgpt/gpt-6.2-astra", "max", "max"},
+		{"chatgpt/gpt-6.1-terra", "off", "<model default>"},
+	}
+	for _, row := range table {
+		assert.Equal(t, row.want, litellm(row.upstream, row.effort), "%s %s", row.upstream, row.effort)
+	}
+}
+
+// --- real core with fake providers ---
+
+// effortTestAccount serves provider configs pointing at local httptest servers. Nothing leaves the
+// process: no TeamClaude, Anthropic, OpenAI or local model is contacted.
+type effortTestAccount struct {
+	configs map[schemas.ModelProvider]*schemas.ProviderConfig
+}
+
+func (a *effortTestAccount) add(provider schemas.ModelProvider, baseURL string, base schemas.ModelProvider) {
+	cfg := &schemas.ProviderConfig{
+		NetworkConfig: schemas.NetworkConfig{
+			BaseURL:                        baseURL,
+			DefaultRequestTimeoutInSeconds: 30,
+			MaxRetries:                     0,
+		},
+		ConcurrencyAndBufferSize: schemas.ConcurrencyAndBufferSize{Concurrency: 1, BufferSize: 4},
+	}
+	if base != "" {
+		cfg.CustomProviderConfig = &schemas.CustomProviderConfig{BaseProviderType: base}
+	}
+	a.configs[provider] = cfg
+}
+
+func (a *effortTestAccount) GetConfiguredProviders() ([]schemas.ModelProvider, error) {
+	out := make([]schemas.ModelProvider, 0, len(a.configs))
+	for p := range a.configs {
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+func (a *effortTestAccount) GetKeysForProvider(_ context.Context, p schemas.ModelProvider) ([]schemas.Key, error) {
+	return []schemas.Key{{ID: string(p) + "-key", Value: *schemas.NewSecretVar("sk-test-" + string(p)), Models: schemas.WhiteList{"*"}, Weight: 1}}, nil
+}
+
+func (a *effortTestAccount) GetConfigForProvider(p schemas.ModelProvider) (*schemas.ProviderConfig, error) {
+	if cfg, ok := a.configs[p]; ok {
+		c := *cfg
+		return &c, nil
+	}
+	return nil, fmt.Errorf("provider %s not configured", p)
+}
+
+// bodyRecorder stores the outgoing body each fake provider received, in order.
+type bodyRecorder struct {
+	mu     sync.Mutex
+	bodies []recordedBody
+}
+
+type recordedBody struct {
+	provider string
+	body     map[string]any
+}
+
+// server starts a fake provider. fail answers 500; otherwise it answers an OpenAI-shaped
+// completion (streamed when the body asked for a stream), or the agent-loop tool call when
+// toolTurn is set and the body has no tool result yet.
+func (r *bodyRecorder) server(t *testing.T, provider string, fail, toolTurn bool) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		raw, _ := io.ReadAll(req.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		r.mu.Lock()
+		r.bodies = append(r.bodies, recordedBody{provider: provider, body: body})
+		r.mu.Unlock()
+		if fail {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"error":{"message":"fake upstream down","type":"server_error"}}`)
+			return
+		}
+		if stream, _ := body["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}\n\n")
+			fmt.Fprint(w, "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if toolTurn && !strings.Contains(string(raw), `"role":"tool"`) {
+			fmt.Fprint(w, `{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":[{"id":"call-1","type":"function","function":{"name":"bifrostInternal-echo","arguments":"{\"message\":\"hi\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+			return
+		}
+		fmt.Fprint(w, `{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func (r *bodyRecorder) snapshot() []recordedBody {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]recordedBody(nil), r.bodies...)
+}
+
+func standardRuleStore(t *testing.T) rules.Store {
+	t.Helper()
+	store, err := rules.NewLocalStore(context.Background(), rules.NewMockLogger(), nil)
+	require.NoError(t, err)
+	require.NoError(t, store.UpsertRule(context.Background(), &configstoreTables.TableRoutingRule{
+		ID:            "opencode-standard",
+		Name:          "opencode-standard",
+		CelExpression: "model == 'standard'",
+		Targets: []configstoreTables.TableRoutingTarget{
+			{Provider: bifrost.Ptr("qwen-kv-router"), Model: bifrost.Ptr("ai-server1-local"), Weight: 1.0},
+		},
+		ParsedFallbacks: []configstoreTables.RoutingFallback{
+			{Fallback: schemas.Fallback{Provider: schemas.Anthropic, Model: "claude-sonnet-5-5"}},
+			{Fallback: schemas.Fallback{Provider: "chatgpt-pessoal", Model: "bifrost-chatgpt-gpt-6-luna"}},
+		},
+		Enabled: bifrost.Ptr(true),
+		Scope:   "global",
+	}))
+	return store
+}
+
+// TestEffortPolicyAcrossRealFallbackChain runs the real routing plugin inside a real Bifrost core:
+// a routing rule picks the chain for "standard", every rung but the last fails, and each fake
+// provider records the body it received. Each attempt must carry its own effort, and the caller's
+// objects (Reasoning, ExtraParams) must be the same after the chain as before.
+func TestEffortPolicyAcrossRealFallbackChain(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			rec := &bodyRecorder{}
+			account := &effortTestAccount{configs: map[schemas.ModelProvider]*schemas.ProviderConfig{}}
+			account.add("qwen-kv-router", rec.server(t, "qwen-kv-router", true, false), schemas.OpenAI)
+			account.add(schemas.Anthropic, rec.server(t, "anthropic", true, false), "")
+			account.add("chatgpt-pessoal", rec.server(t, "chatgpt-pessoal", false, false), schemas.OpenAI)
+
+			plugin, err := InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, standardRuleStore(t), NewMockGovernance())
+			require.NoError(t, err)
+			plugin.setEffortPolicy(mustParseEffortPolicy(t, testEffortPolicyJSON))
+
+			client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+				Account:    account,
+				Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+				LLMPlugins: []schemas.LLMPlugin{plugin},
+			})
+			require.NoError(t, err)
+			t.Cleanup(client.Shutdown)
+
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+			ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"x-ait-effort-policy": "1"})
+			clientReasoning := &schemas.ChatReasoning{Effort: schemas.Ptr("xhigh")}
+			extra := map[string]any{"top_k": 40}
+			req := &schemas.BifrostChatRequest{
+				Provider: "qwen-kv-router",
+				Model:    "standard",
+				Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+				Params:   &schemas.ChatParameters{MaxCompletionTokens: schemas.Ptr(16000), Reasoning: clientReasoning, ExtraParams: extra},
+			}
+
+			if stream {
+				ch, bErr := client.ChatCompletionStreamRequest(ctx, req)
+				require.Nil(t, bErr, "stream setup: %v", bErr)
+				var content strings.Builder
+				for chunk := range ch {
+					require.Nil(t, chunk.BifrostError)
+					if chunk.BifrostChatResponse != nil {
+						for _, c := range chunk.BifrostChatResponse.Choices {
+							if c.ChatStreamResponseChoice != nil && c.ChatStreamResponseChoice.Delta != nil && c.ChatStreamResponseChoice.Delta.Content != nil {
+								content.WriteString(*c.ChatStreamResponseChoice.Delta.Content)
+							}
+						}
+					}
+				}
+				assert.Equal(t, "hello", content.String())
+			} else {
+				resp, bErr := client.ChatCompletionRequest(ctx, req)
+				require.Nil(t, bErr, "request: %v", bErr)
+				require.NotNil(t, resp)
+			}
+
+			got := rec.snapshot()
+			providers := make([]string, len(got))
+			for i, b := range got {
+				providers[i] = b.provider
+			}
+			require.Equal(t, []string{"qwen-kv-router", "anthropic", "chatgpt-pessoal"}, providers)
+
+			// Primary Qwen: reasoning_effort low (the client's xhigh is ignored).
+			assert.Equal(t, "low", got[0].body["reasoning_effort"])
+			assert.Equal(t, "ai-server1-local", got[0].body["model"])
+			// Fallback Claude Sonnet 5.5: adaptive thinking plus output_config.effort high.
+			outputConfig, _ := got[1].body["output_config"].(map[string]any)
+			require.NotNil(t, outputConfig, "anthropic body: %v", got[1].body)
+			assert.Equal(t, "high", outputConfig["effort"])
+			thinking, _ := got[1].body["thinking"].(map[string]any)
+			require.NotNil(t, thinking)
+			assert.Equal(t, "adaptive", thinking["type"])
+			// Fallback GPT Luna: the default_level medium, not the Claude value.
+			assert.Equal(t, "medium", got[2].body["reasoning_effort"])
+			assert.Equal(t, "bifrost-chatgpt-gpt-6-luna", got[2].body["model"])
+
+			assert.Equal(t, "xhigh", *clientReasoning.Effort, "the caller's Reasoning object is never modified")
+			assert.Equal(t, map[string]any{"top_k": 40}, extra, "the caller's ExtraParams survive the Anthropic attempt")
+
+			var policyLogs []string
+			for _, entry := range ctx.GetRoutingEngineLogs() {
+				if strings.HasPrefix(entry.Message, "effort-policy: ") {
+					policyLogs = append(policyLogs, entry.Message)
+				}
+			}
+			require.Len(t, policyLogs, 3, "one log per attempt: %v", policyLogs)
+		})
+	}
+}
+
+// TestEffortPolicyAppliesOnAgentContinuation is the review S6 regression: an MCP agent loop's
+// second turn goes through continueOnServedRoute, which re-enters tryRequest on the route that
+// served turn 1 without running the fallback chain again. The hook must apply there too, with
+// the rung that served turn 1.
+func TestEffortPolicyAppliesOnAgentContinuation(t *testing.T) {
+	rec := &bodyRecorder{}
+	account := &effortTestAccount{configs: map[schemas.ModelProvider]*schemas.ProviderConfig{}}
+	account.add("qwen-kv-router", rec.server(t, "qwen-kv-router", true, false), schemas.OpenAI)
+	account.add(schemas.Anthropic, rec.server(t, "anthropic", true, false), "")
+	account.add("chatgpt-pessoal", rec.server(t, "chatgpt-pessoal", false, true), schemas.OpenAI)
+
+	plugin, err := InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, standardRuleStore(t), NewMockGovernance())
+	require.NoError(t, err)
+	plugin.setEffortPolicy(mustParseEffortPolicy(t, testEffortPolicyJSON))
+
+	client, err := bifrost.Init(context.Background(), schemas.BifrostConfig{
+		Account:    account,
+		Logger:     bifrost.NewDefaultLogger(schemas.LogLevelError),
+		LLMPlugins: []schemas.LLMPlugin{plugin},
+		MCPConfig:  &schemas.MCPConfig{},
+	})
+	require.NoError(t, err)
+	t.Cleanup(client.Shutdown)
+	echo := schemas.ChatTool{Type: schemas.ChatToolTypeFunction, Function: &schemas.ChatToolFunction{
+		Name:       "echo",
+		Parameters: &schemas.ToolFunctionParameters{Type: "object", Properties: schemas.NewOrderedMapFromPairs(schemas.KV("message", map[string]interface{}{"type": "string"}))},
+	}}
+	require.NoError(t, client.RegisterMCPTool("echo", "Echoes the message", func(args any) (string, error) { return "echoed", nil }, echo))
+	for _, state := range client.MCPManager.GetClients() {
+		if state.ExecutionConfig.ID == "bifrostInternal" {
+			state.ExecutionConfig.ToolsToAutoExecute = []string{"*"}
+			require.NoError(t, client.MCPManager.UpdateClient(state.ExecutionConfig.ID, state.ExecutionConfig))
+		}
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now().Add(30*time.Second))
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"x-ait-effort-policy": "1"})
+	resp, bErr := client.ChatCompletionRequest(ctx, &schemas.BifrostChatRequest{
+		Provider: "qwen-kv-router",
+		Model:    "standard",
+		Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("echo hi")}}},
+		Params:   &schemas.ChatParameters{Reasoning: &schemas.ChatReasoning{Effort: schemas.Ptr("xhigh")}},
+	})
+	require.Nil(t, bErr, "request: %v", bErr)
+	require.NotNil(t, resp)
+
+	got := rec.snapshot()
+	providers := make([]string, len(got))
+	for i, b := range got {
+		providers[i] = b.provider
+	}
+	require.Equal(t, []string{"qwen-kv-router", "anthropic", "chatgpt-pessoal", "chatgpt-pessoal"}, providers,
+		"turn 2 stays on the fallback that served turn 1")
+	assert.Equal(t, "medium", got[2].body["reasoning_effort"], "turn 1")
+	assert.Equal(t, "medium", got[3].body["reasoning_effort"], "turn 2 (continuation)")
+}
+
+// --- standalone check against the deployed routing chains (review S5) ---
+
+// TestEffortPolicyAgainstRoutingExport compares a policy with the resolved routing chains of a
+// routing export (ai-terminal-config bifrost/routing-export.json, twins included). It runs only
+// when both paths are given, so the unit suite needs no external file:
+//
+//	EFFORT_POLICY_CHECK_POLICY=<policy.json> EFFORT_POLICY_CHECK_EXPORT=<routing-export.json> \
+//	  go test ./plugins/routing/ -run TestEffortPolicyAgainstRoutingExport -v
+//
+// It reports, per virtual model in the policy: rungs that match no rung of any chain for that
+// model (dead entries), chain rungs the policy does not cover (pass-through), and chains that put
+// two models of one logical provider in the same chain.
+func TestEffortPolicyAgainstRoutingExport(t *testing.T) {
+	policyPath, exportPath := os.Getenv("EFFORT_POLICY_CHECK_POLICY"), os.Getenv("EFFORT_POLICY_CHECK_EXPORT")
+	if policyPath == "" || exportPath == "" {
+		t.Skip("set EFFORT_POLICY_CHECK_POLICY and EFFORT_POLICY_CHECK_EXPORT to run")
+	}
+	policy, err := LoadEffortPolicy(policyPath)
+	require.NoError(t, err)
+	raw, err := os.ReadFile(exportPath)
+	require.NoError(t, err)
+	problems := checkPolicyAgainstExport(t, policy, raw)
+	for _, p := range problems {
+		t.Error(p)
+	}
+	t.Logf("%d problem(s)", len(problems))
+}
+
+type exportRule struct {
+	Name          string   `json:"name"`
+	Enabled       bool     `json:"enabled"`
+	CelExpression string   `json:"cel_expression"`
+	Fallbacks     []string `json:"fallbacks"`
+	Targets       []struct {
+		Provider string `json:"provider"`
+		Model    string `json:"model"`
+	} `json:"targets"`
+}
+
+// checkPolicyAgainstExport returns one message per problem. The virtual model of a rule is read
+// from its CEL expression "model == '<name>'" (the shape every opencode-* rule uses).
+func checkPolicyAgainstExport(t *testing.T, policy *EffortPolicy, raw []byte) []string {
+	t.Helper()
+	var export struct {
+		Rules []exportRule `json:"rules"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &export))
+	chains := map[string][][2]string{} // virtual model -> rungs of all its rules (provider, model)
+	var problems []string
+	for _, rule := range export.Rules {
+		if !rule.Enabled {
+			continue
+		}
+		const prefix = "model == '"
+		i := strings.Index(rule.CelExpression, prefix)
+		if i < 0 {
+			continue
+		}
+		rest := rule.CelExpression[i+len(prefix):]
+		name := rest[:strings.Index(rest, "'")]
+		var chain [][2]string
+		for _, target := range rule.Targets {
+			chain = append(chain, [2]string{target.Provider, target.Model})
+		}
+		for _, fb := range rule.Fallbacks {
+			provider, model, _ := strings.Cut(fb, "/")
+			chain = append(chain, [2]string{provider, model})
+		}
+		models := map[string]string{}
+		for _, r := range chain {
+			logical := policy.logicalProvider(r[0])
+			if other, ok := models[logical]; ok && other != r[1] {
+				if _, inPolicy := policy.VirtualModels[name]; inPolicy {
+					problems = append(problems, fmt.Sprintf("rule %s: provider %s has two models (%s, %s)", rule.Name, logical, other, r[1]))
+				}
+			}
+			models[logical] = r[1]
+		}
+		chains[name] = append(chains[name], chain...)
+	}
+	for name, vm := range policy.VirtualModels {
+		chain, ok := chains[name]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("virtual model %s: no routing rule matches it", name))
+			continue
+		}
+		for _, rung := range vm.Rungs {
+			found := false
+			for _, r := range chain {
+				if r[1] == rung.Model && (rung.Provider == "" || rung.Provider == r[0]) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				problems = append(problems, fmt.Sprintf("virtual model %s: rung %s/%s is in no chain (dead entry)", name, rung.Provider, rung.Model))
+			}
+		}
+		for _, r := range chain {
+			if vm.findRung(schemas.ModelProvider(r[0]), r[1]) == nil {
+				problems = append(problems, fmt.Sprintf("virtual model %s: chain rung %s/%s has no policy entry (pass-through)", name, r[0], r[1]))
+			}
+		}
+	}
+	// A virtual model and its twins repeat the same rungs: report each message once.
+	seenProblem := map[string]bool{}
+	unique := problems[:0]
+	for _, p := range problems {
+		if !seenProblem[p] {
+			seenProblem[p] = true
+			unique = append(unique, p)
+		}
+	}
+	return unique
+}
+
+func TestCheckPolicyAgainstExport(t *testing.T) {
+	export := []byte(`{"rules": [
+	  {"name": "opencode-standard", "enabled": true, "cel_expression": "model == 'standard'",
+	   "targets": [{"provider": "qwen-kv-router", "model": "ai-server1-local"}],
+	   "fallbacks": ["teamclaude-canary/claude-sonnet-5-5", "chatgpt-xdpnet/terra", "chatgpt-pessoal/terra", "teamclaude-canary/claude-haiku-4-5"]},
+	  {"name": "opencode-standard-local", "enabled": true, "cel_expression": "model == 'standard' && headers['x-ait-mode'] == 'local'",
+	   "targets": [{"provider": "qwen-kv-router", "model": "ai-server1-local"}]}]}`)
+	policy := mustParseEffortPolicy(t, `{"version": 1, "enabled": true,
+	  "provider_aliases": {"chatgpt-xdpnet": "chatgpt", "chatgpt-pessoal": "chatgpt"},
+	  "virtual_models": {
+	    "standard": {"rungs": [{"provider": "qwen-kv-router", "model": "ai-server1-local", "effort": "low"},
+	      {"provider": "teamclaude-canary", "model": "claude-sonnet-5-5", "effort": "high"},
+	      {"model": "terra", "effort": "medium"}, {"model": "luna", "effort": "low"}]},
+	    "ghost": {"rungs": []}}}`)
+	problems := checkPolicyAgainstExport(t, policy, export)
+	assert.ElementsMatch(t, []string{
+		"rule opencode-standard: provider teamclaude-canary has two models (claude-sonnet-5-5, claude-haiku-4-5)",
+		"virtual model standard: rung /luna is in no chain (dead entry)",
+		"virtual model standard: chain rung teamclaude-canary/claude-haiku-4-5 has no policy entry (pass-through)",
+		"virtual model ghost: no routing rule matches it",
+	}, problems)
 }
