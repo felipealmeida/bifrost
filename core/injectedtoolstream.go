@@ -489,6 +489,8 @@ func chainInjectedStream(ctx *schemas.BifrostContext, turns injectedStreamTurns,
 
 // startInjectedChatStream serves a streaming chat attempt whose provider injects tools.
 func (bifrost *Bifrost) startInjectedChatStream(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, original *schemas.BifrostChatRequest, set *injectedToolSet, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context)) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	// Apply the provider's configured first-byte window (see handleProviderStreamRequest).
+	providerUtils.SetStreamFirstByteTimeoutIfEmpty(ctx, config.NetworkConfig.StreamFirstByteTimeoutInSeconds)
 	session := newInjectedChatStream(set)
 	turn := applyInjectedToolsChat(original, set)
 	return chainInjectedStream(ctx, injectedStreamTurns{
@@ -528,6 +530,7 @@ func (bifrost *Bifrost) startInjectedChatStream(ctx *schemas.BifrostContext, pro
 // startInjectedResponsesStream serves a streaming Responses attempt whose provider
 // injects tools.
 func (bifrost *Bifrost) startInjectedResponsesStream(ctx *schemas.BifrostContext, provider schemas.Provider, config *schemas.ProviderConfig, key schemas.Key, original *schemas.BifrostResponsesRequest, set *injectedToolSet, postHookRunner schemas.PostHookRunner, postHookSpanFinalizer func(context.Context)) (chan *schemas.BifrostStreamChunk, *schemas.BifrostError) {
+	providerUtils.SetStreamFirstByteTimeoutIfEmpty(ctx, config.NetworkConfig.StreamFirstByteTimeoutInSeconds)
 	session := newInjectedResponsesStream(set)
 	turn := applyInjectedToolsResponses(original, set)
 	return chainInjectedStream(ctx, injectedStreamTurns{
