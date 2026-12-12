@@ -539,17 +539,9 @@ func extraHeaderSpanAttribute(name string, values []string) (any, bool) {
 }
 
 func ClearContextForInternalRequest(ctx *schemas.BifrostContext) {
-	// This write is load-bearing for every ClearValue below it, not just for the
-	// witness it parks. ClearValue shadows a parent's value through this context's
-	// OWN value map, and NewBifrostContext leaves that map unallocated until
-	// something is written; on a fresh derived context every ClearValue is
-	// therefore a no-op and the caller's values - their direct key, api-key id and
-	// extra headers among them - stay visible to the sub-request. SetValue
-	// allocates the map, so it has to come first. The egress type assertion treats
-	// the nil it parks here as no witness at all.
-	ctx.SetValue(schemas.BifrostContextKeyAnthropicNativeRequestSurface, nil)
-	// Expertise fork: also shed the provider-private native effort witness (it was inherited
-	// before), and the per-attempt effort-policy override.
+	// The caller's recorded Anthropic native request surface and native effort (expertise fork:
+	// the effort witness used to be inherited). ShedNativeWitnesses owns both writes. ClearValue
+	// below works on a fresh derived context too: it allocates the context's own value map.
 	anthropic.ShedNativeWitnesses(ctx)
 	ctx.ClearValue(schemas.BifrostContextKeyReasoningPolicyOverride)
 	// Key routing.

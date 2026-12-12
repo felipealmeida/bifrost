@@ -896,8 +896,8 @@ func ShedNativeWitnesses(ctx *schemas.BifrostContext) {
 	if ctx == nil {
 		return
 	}
-	// SetValue (not ClearValue) shadows the parent's value even on a fresh child whose own value
-	// map is still unallocated; the readers' type assertions treat nil as no witness.
+	// A nil value on the child shadows the parent's; the readers' type assertions treat nil as
+	// no witness.
 	ctx.SetValue(anthropicNativeRequestSurfaceKey, nil)
 	ctx.SetValue(anthropicNativeEffortKey, nil)
 }
