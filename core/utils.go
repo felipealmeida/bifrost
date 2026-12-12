@@ -547,6 +547,7 @@ func ClearContextForInternalRequest(ctx *schemas.BifrostContext) {
 	// allocates the map, so it has to come first. The egress type assertion treats
 	// the nil it parks here as no witness at all.
 	ctx.SetValue(schemas.BifrostContextKeyAnthropicNativeRequestSurface, nil)
+	ctx.ClearValue(schemas.BifrostContextKeyReasoningPolicyOverride)
 	// Key routing.
 	ctx.ClearValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys)
 	ctx.ClearValue(schemas.BifrostContextKeyRoutingPinnedAPIKeyID)

@@ -694,7 +694,7 @@ func setAnthropicNativeEffort(ctx *schemas.BifrostContext, effort string, thinki
 // carrying output_config.effort, which is every OpenAI-shaped inbound dialect --
 // those keep the existing behaviour where an effort implies reasoning is on.
 func anthropicNativeEffortFrom(ctx *schemas.BifrostContext) (anthropicNativeEffort, bool) {
-	if ctx == nil {
+	if ctx == nil || reasoningPolicyOverride(ctx) {
 		return anthropicNativeEffort{}, false
 	}
 	native, ok := ctx.Value(anthropicNativeEffortKey).(anthropicNativeEffort)
@@ -887,6 +887,17 @@ func anthropicNativeRequestSurfaceFrom(ctx *schemas.BifrostContext) (anthropicNa
 	return surface, ok
 }
 
+// reasoningPolicyOverride reports that a policy (the routing plugin's effort policy, expertise
+// fork) wrote this attempt's reasoning. The routing plugin sets the key on every attempt it sees,
+// true or false, so a value never carries over from one fallback attempt to the next. While it is
+// true the caller's recorded native thinking and effort are not restored: the recorded witness
+// cannot tell a policy's "omit" (nil reasoning) from a lost parameter, and a recorded effort
+// would otherwise win over the policy's on thinking-omitted requests.
+func reasoningPolicyOverride(ctx *schemas.BifrostContext) bool {
+	override, _ := ctx.Value(schemas.BifrostContextKeyReasoningPolicyOverride).(bool)
+	return override
+}
+
 // compatDroppedParams reports which parameters the built-in compat plugin
 // removed because the model catalog did not allowlist them.
 //
@@ -936,6 +947,11 @@ func restoreNativeAnthropicRequestSurface(ctx *schemas.BifrostContext, req *Anth
 	surface, ok := anthropicNativeRequestSurfaceFrom(ctx)
 	if !ok {
 		// Not a native Anthropic Messages ingress: keep upstream's behaviour.
+		return
+	}
+	if reasoningPolicyOverride(ctx) {
+		// An effort policy wrote this attempt's reasoning (expertise fork): that is the
+		// decision, so the caller's recorded thinking is not restored over it.
 		return
 	}
 	caps := schemas.ResolveModelCaps(provider, capModel)

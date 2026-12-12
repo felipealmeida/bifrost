@@ -17,6 +17,7 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/providers/openai"
+	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
@@ -445,32 +446,32 @@ func TestEffortPolicyExtraParamsSurviveAnthropicAttempt(t *testing.T) {
 func TestEffortPolicyOmitStripsNativeReasoning(t *testing.T) {
 	plugin := newEffortTestPlugin(t, testEffortPolicyJSON)
 
-	t.Run("anthropic chat", func(t *testing.T) {
+	t.Run("anthropic chat final body", func(t *testing.T) {
 		caller := chatReq("anthropic", "claude-sonnet-5-5", nil)
 		caller.ChatRequest.Params.Reasoning = &schemas.ChatReasoning{Effort: schemas.Ptr("high"), Type: schemas.Ptr("between_tools"), Display: schemas.Ptr("summarized")}
 		caller.ChatRequest.Params.ExtraParams = map[string]any{
 			"thinking":      map[string]any{"type": "adaptive"},
-			"output_config": map[string]any{"effort": "max", "task_budget": map[string]any{"total": 1000}},
+			"output_config": map[string]any{"effort": "max", "task_budget": map[string]any{"type": "tokens", "total": 20000}},
 		}
-		out := hook(t, plugin, effortCtx("omit-claude", true), caller)
+		ctx := effortCtx("omit-claude", true)
+		out := hook(t, plugin, ctx, caller)
 		assert.Nil(t, out.ChatRequest.Params.Reasoning)
-		body := anthropicBody(t, out.ChatRequest)
-		assert.NotContains(t, body, "thinking", "no thinking rebuilt from ExtraParams or between_tools")
-		if oc, ok := body["output_config"].(map[string]any); ok {
-			assert.NotContains(t, oc, "effort")
-		}
-		assert.Equal(t, map[string]any{"total": 1000}, out.ChatRequest.Params.ExtraParams["output_config"].(map[string]any)["task_budget"],
-			"unrelated output_config members are kept")
+		body := anthropicChatWire(t, ctx, out.ChatRequest)
+		assert.False(t, jsonHas(body, "thinking"), "no thinking rebuilt from ExtraParams or between_tools: %s", body)
+		assert.False(t, jsonHas(body, "output_config.effort"), "%s", body)
+		assert.EqualValues(t, 20000, jsonNum(body, "output_config.task_budget.total"), "the sibling output_config key reaches the wire: %s", body)
 		assert.Equal(t, "between_tools", *caller.ChatRequest.Params.Reasoning.Type, "caller unchanged")
 		assert.Contains(t, caller.ChatRequest.Params.ExtraParams, "thinking", "caller unchanged")
 	})
 
-	t.Run("openai chat", func(t *testing.T) {
+	t.Run("openai chat final body", func(t *testing.T) {
 		caller := chatReq("chatgpt-xdpnet", "bifrost-chatgpt-gpt-6.1-terra", schemas.Ptr("high"))
 		caller.ChatRequest.Params.ExtraParams = map[string]any{"reasoning_effort": "high", "user_tag": "x"}
-		body := customOpenAIBody(t, hook(t, plugin, effortCtx("omit-claude", true), caller).ChatRequest)
-		assert.NotContains(t, body, "reasoning_effort")
-		assert.NotContains(t, body, "reasoning")
+		ctx := effortCtx("omit-claude", true)
+		body := openAIChatWire(t, ctx, hook(t, plugin, ctx, caller).ChatRequest)
+		assert.False(t, jsonHas(body, "reasoning_effort"), "%s", body)
+		assert.False(t, jsonHas(body, "reasoning"), "%s", body)
+		assert.Equal(t, "x", jsonStr(body, "user_tag"), "other extra params still merged: %s", body)
 	})
 
 	t.Run("openai responses", func(t *testing.T) {
@@ -478,6 +479,161 @@ func TestEffortPolicyOmitStripsNativeReasoning(t *testing.T) {
 		body := openAIResponsesBody(t, hook(t, plugin, effortCtx("omit-claude", true), caller).ResponsesRequest)
 		reasoning, present := body["reasoning"]
 		assert.True(t, !present || reasoning == nil, "no reasoning object (summary dropped too): %v", reasoning)
+	})
+}
+
+// TestEffortPolicyOutputConfigEffortEveryShape is the review-2 R3 regression: ExtraParams reach
+// the wire through MergeExtraParamsIntoJSON, which marshals whatever concrete type is stored. A
+// caller's output_config.effort in any JSON-object shape must not override the policy, and the
+// sibling output_config keys must still reach the FINAL serialized body.
+func TestEffortPolicyOutputConfigEffortEveryShape(t *testing.T) {
+	type taskBudget struct {
+		Type  string `json:"type"`
+		Total int    `json:"total"`
+	}
+	type outputConfig struct {
+		Effort     string     `json:"effort"`
+		TaskBudget taskBudget `json:"task_budget"`
+	}
+	shapes := map[string]any{
+		"map[string]any":    map[string]any{"effort": "max", "task_budget": map[string]any{"type": "tokens", "total": 20000}},
+		"json.RawMessage":   json.RawMessage(`{"effort":"max","task_budget":{"type":"tokens","total":20000}}`),
+		"[]byte":            []byte(`{"effort":"max","task_budget":{"type":"tokens","total":20000}}`),
+		"json string":       `{"effort":"max","task_budget":{"type":"tokens","total":20000}}`,
+		"typed struct":      outputConfig{Effort: "max", TaskBudget: taskBudget{Type: "tokens", Total: 20000}},
+		"pointer to struct": &outputConfig{Effort: "max", TaskBudget: taskBudget{Type: "tokens", Total: 20000}},
+	}
+	plugin := newEffortTestPlugin(t, testEffortPolicyJSON)
+	for name, shape := range shapes {
+		t.Run(name, func(t *testing.T) {
+			caller := chatReq("anthropic", "claude-sonnet-5-5", schemas.Ptr("low"))
+			caller.ChatRequest.Params.ExtraParams = map[string]any{"output_config": shape}
+			ctx := effortCtx("standard", true)
+			body := anthropicChatWire(t, ctx, hook(t, plugin, ctx, caller).ChatRequest)
+			assert.Equal(t, "high", jsonStr(body, "output_config.effort"), "the policy effort wins: %s", body)
+			assert.EqualValues(t, 20000, jsonNum(body, "output_config.task_budget.total"), "sibling kept: %s", body)
+			assert.Equal(t, shape, caller.ChatRequest.Params.ExtraParams["output_config"], "the caller's value is not modified")
+		})
+	}
+	// map[string]string (only string members): the effort is stripped, the sibling kept.
+	t.Run("map[string]string", func(t *testing.T) {
+		caller := chatReq("chatgpt-xdpnet", "bifrost-chatgpt-gpt-6-luna", nil)
+		caller.ChatRequest.Params.ExtraParams = map[string]any{"output_config": map[string]string{"effort": "max", "verbosity": "low"}}
+		ctx := effortCtx("standard", true)
+		body := openAIChatWire(t, ctx, hook(t, plugin, ctx, caller).ChatRequest)
+		assert.False(t, jsonHas(body, "output_config.effort"), "%s", body)
+		assert.Equal(t, "low", jsonStr(body, "output_config.verbosity"), "%s", body)
+		assert.Equal(t, "medium", jsonStr(body, "reasoning_effort"), "%s", body)
+	})
+	// A value that is not a JSON object cannot carry an effort and is passed on unchanged.
+	assert.Nil(t, policyExtraParams(map[string]any{"output_config": 7})["missing"])
+	assert.Equal(t, 7, policyExtraParams(map[string]any{"output_config": 7})["output_config"])
+}
+
+// TestEffortPolicyBudgetBeatsClientThinkingType is review-2 R4: a client thinking type
+// "between_tools" is checked before the budget by the Anthropic converters, so the policy clears
+// it when it imposes a fixed budget. Asserted on the Chat and Responses wires.
+func TestEffortPolicyBudgetBeatsClientThinkingType(t *testing.T) {
+	plugin := newEffortTestPlugin(t, testEffortPolicyJSON)
+
+	chat := chatReq("anthropic", "claude-haiku-4-5", nil)
+	chat.ChatRequest.Params.Reasoning = &schemas.ChatReasoning{Type: schemas.Ptr("between_tools"), Effort: schemas.Ptr("high")}
+	ctx := effortCtx("budget", true)
+	body := anthropicChatWire(t, ctx, hook(t, plugin, ctx, chat).ChatRequest)
+	assert.Equal(t, "enabled", jsonStr(body, "thinking.type"), "chat: %s", body)
+	assert.EqualValues(t, 4096, jsonNum(body, "thinking.budget_tokens"), "chat: %s", body)
+	assert.Equal(t, "between_tools", *chat.ChatRequest.Params.Reasoning.Type, "caller unchanged")
+
+	responses := responsesReq("anthropic", "claude-haiku-4-5", &schemas.ResponsesParametersReasoning{Type: schemas.Ptr("between_tools"), Effort: schemas.Ptr("high")})
+	responses.ResponsesRequest.Params.MaxOutputTokens = schemas.Ptr(16000)
+	ctx = effortCtx("budget", true)
+	body = anthropicResponsesWire(t, ctx, hook(t, plugin, ctx, responses).ResponsesRequest)
+	assert.Equal(t, "enabled", jsonStr(body, "thinking.type"), "responses: %s", body)
+	assert.EqualValues(t, 4096, jsonNum(body, "thinking.budget_tokens"), "responses: %s", body)
+}
+
+// anthropicMessagesIngress converts a native Anthropic Messages body the way the /anthropic/v1/messages
+// integration does (typed path): it records the caller's native thinking / effort on ctx and
+// returns the neutral Responses request the rest of the pipeline sees.
+func anthropicMessagesIngress(t *testing.T, ctx *schemas.BifrostContext, body string) *schemas.BifrostResponsesRequest {
+	t.Helper()
+	var native anthropic.AnthropicMessageRequest
+	require.NoError(t, json.Unmarshal([]byte(body), &native))
+	req := native.ToBifrostResponsesRequest(ctx)
+	require.NotNil(t, req)
+	return req
+}
+
+// TestEffortPolicyBeatsAnthropicMessagesNativeRestore is review-2 R2. A typed Anthropic Messages
+// ingress records the caller's own thinking and effort, and the Anthropic egress restores them
+// when the neutral reasoning looks "unchanged" (a nil reasoning counts as unchanged) or when the
+// caller sent an effort without thinking. A policy write on the attempt must win over both, and
+// must not leak into a later attempt the policy leaves alone.
+func TestEffortPolicyBeatsAnthropicMessagesNativeRestore(t *testing.T) {
+	policy := `{"version": 1, "enabled": true, "virtual_models": {
+	  "omit-sonnet": {"rungs": [{"provider": "anthropic", "model": "claude-sonnet-5-5", "effort": "omit"}]},
+	  "low-sonnet":  {"rungs": [{"provider": "anthropic", "model": "claude-sonnet-5-5", "effort": "low"}]}}}`
+	plugin := newEffortTestPlugin(t, policy)
+	const betweenTools = `{"model": "claude-sonnet-5-5", "max_tokens": 16000, "messages": [{"role": "user", "content": "hi"}],
+	  "thinking": {"type": "between_tools"}, "output_config": {"effort": "max"}}`
+	const effortOnly = `{"model": "claude-sonnet-5-5", "max_tokens": 16000, "messages": [{"role": "user", "content": "hi"}],
+	  "output_config": {"effort": "max"}}`
+
+	attempt := func(virtual, body string) (*schemas.BifrostContext, *schemas.BifrostResponsesRequest) {
+		ctx := effortCtx(virtual, false)
+		req := anthropicMessagesIngress(t, ctx, body)
+		req.Provider = "anthropic"
+		out := hook(t, plugin, ctx, &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: req})
+		return ctx, out.ResponsesRequest
+	}
+
+	t.Run("control: without a policy the caller's thinking is restored", func(t *testing.T) {
+		ctx, req := attempt("no-policy", betweenTools)
+		body := anthropicResponsesWire(t, ctx, req)
+		assert.Equal(t, "between_tools", jsonStr(body, "thinking.type"), "%s", body)
+		assert.Equal(t, "max", jsonStr(body, "output_config.effort"), "%s", body)
+	})
+	t.Run("omit wins over the restored between_tools thinking", func(t *testing.T) {
+		ctx, req := attempt("omit-sonnet", betweenTools)
+		body := anthropicResponsesWire(t, ctx, req)
+		assert.False(t, jsonHas(body, "thinking"), "%s", body)
+		assert.False(t, jsonHas(body, "output_config.effort"), "%s", body)
+	})
+	t.Run("positive effort wins over the caller's recorded effort", func(t *testing.T) {
+		ctx, req := attempt("low-sonnet", betweenTools)
+		body := anthropicResponsesWire(t, ctx, req)
+		assert.Equal(t, "low", jsonStr(body, "output_config.effort"), "the policy effort, not the caller's max: %s", body)
+		// The policy owns the effort. The caller's thinking MODE (between_tools, Sonnet 5.5's
+		// lowest setting, documented as independent of effort) stays on the neutral request and
+		// is converted from there, not restored from the recorded witness. It is cleared only by
+		// "omit" and by a fixed thinking_budget (see TestEffortPolicyBudgetBeatsClientThinkingType).
+		assert.Equal(t, "between_tools", jsonStr(body, "thinking.type"), "%s", body)
+	})
+	t.Run("positive effort on a caller with adaptive thinking", func(t *testing.T) {
+		ctx, req := attempt("low-sonnet", `{"model": "claude-sonnet-5-5", "max_tokens": 16000, "messages": [{"role": "user", "content": "hi"}],
+		  "thinking": {"type": "adaptive"}, "output_config": {"effort": "max"}}`)
+		body := anthropicResponsesWire(t, ctx, req)
+		assert.Equal(t, "adaptive", jsonStr(body, "thinking.type"), "%s", body)
+		assert.Equal(t, "low", jsonStr(body, "output_config.effort"), "%s", body)
+	})
+	t.Run("positive effort wins over the recorded effort when thinking was omitted", func(t *testing.T) {
+		ctx, req := attempt("low-sonnet", effortOnly)
+		body := anthropicResponsesWire(t, ctx, req)
+		assert.Equal(t, "low", jsonStr(body, "output_config.effort"), "%s", body)
+	})
+	t.Run("the override does not leak into a later attempt the policy leaves alone", func(t *testing.T) {
+		ctx := effortCtx("low-sonnet", false)
+		req := anthropicMessagesIngress(t, ctx, betweenTools)
+		req.Provider = "anthropic"
+		first := hook(t, plugin, ctx, &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: req})
+		require.NotSame(t, req, first.ResponsesRequest)
+		assert.Equal(t, true, ctx.Value(schemas.BifrostContextKeyReasoningPolicyOverride))
+		// Next attempt: a rung the policy does not list (opus), same context, as core does.
+		next := *req
+		next.Model = "claude-opus-5-5"
+		second := hook(t, plugin, ctx, &schemas.BifrostRequest{RequestType: schemas.ResponsesRequest, ResponsesRequest: &next})
+		assert.Same(t, &next, second.ResponsesRequest)
+		assert.Equal(t, false, ctx.Value(schemas.BifrostContextKeyReasoningPolicyOverride), "reset on the attempt the policy left alone")
 	})
 }
 
@@ -493,6 +649,71 @@ func anthropicBody(t *testing.T, req *schemas.BifrostChatRequest) map[string]any
 	require.NoError(t, err)
 	var body map[string]any
 	require.NoError(t, json.Unmarshal(raw, &body))
+	return body
+}
+
+// jsonAt walks a dotted path through a serialized JSON object.
+func jsonAt(body []byte, path string) (any, bool) {
+	var cur any
+	if json.Unmarshal(body, &cur) != nil {
+		return nil, false
+	}
+	for _, key := range strings.Split(path, ".") {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if cur, ok = m[key]; !ok {
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+func jsonHas(body []byte, path string) bool { _, ok := jsonAt(body, path); return ok }
+
+func jsonStr(body []byte, path string) string {
+	v, _ := jsonAt(body, path)
+	str, _ := v.(string)
+	return str
+}
+
+func jsonNum(body []byte, path string) float64 {
+	v, _ := jsonAt(body, path)
+	n, _ := v.(float64)
+	return n
+}
+
+// anthropicChatWire builds the FINAL Anthropic Messages body through the production request
+// builder (conversion, field strip, native restore, ExtraParams merge), as the provider sends it.
+// ExtraParams are merged only when passthrough is on, which is when they can reach the wire.
+func anthropicChatWire(t *testing.T, ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) []byte {
+	t.Helper()
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	body, err := anthropic.BuildAnthropicChatRequestBody(ctx, req, anthropic.AnthropicRequestBuildConfig{Provider: schemas.Anthropic})
+	require.Nil(t, err)
+	return body
+}
+
+func anthropicResponsesWire(t *testing.T, ctx *schemas.BifrostContext, req *schemas.BifrostResponsesRequest) []byte {
+	t.Helper()
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	body, err := anthropic.BuildAnthropicResponsesRequestBody(ctx, req, anthropic.AnthropicRequestBuildConfig{Provider: schemas.Anthropic})
+	require.Nil(t, err)
+	return body
+}
+
+// openAIChatWire builds the FINAL OpenAI chat body the way HandleOpenAIChatCompletionRequest does
+// (converter, marshal, ExtraParams merge with passthrough on).
+func openAIChatWire(t *testing.T, ctx *schemas.BifrostContext, req *schemas.BifrostChatRequest) []byte {
+	t.Helper()
+	ctx.SetValue(schemas.BifrostContextKeyIsCustomProvider, false)
+	ctx.SetValue(schemas.BifrostContextKeyBaseProviderType, schemas.OpenAI)
+	ctx.SetValue(schemas.BifrostContextKeyPassthroughExtraParams, true)
+	body, err := providerUtils.CheckContextAndGetRequestBody(ctx, req, func() (providerUtils.RequestBodyWithExtraParams, error) {
+		return openai.ToOpenAIChatRequest(ctx, req), nil
+	})
+	require.Nil(t, err)
 	return body
 }
 

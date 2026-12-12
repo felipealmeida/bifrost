@@ -409,6 +409,18 @@ func boundedEffort(v string) string {
 // applyEffortPolicy is the PreLLMHook body. It returns the request to send: a copy when it
 // writes, the incoming request otherwise. Anything it does not recognise passes through.
 func (p *RoutingPlugin) applyEffortPolicy(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *schemas.BifrostRequest {
+	out := p.applyEffortPolicyToAttempt(ctx, req)
+	if ctx != nil {
+		// Per attempt, true or false: core reuses the context across the fallback chain, so the
+		// previous attempt's value must never survive into this one. Read by the Anthropic egress
+		// (core/providers/anthropic/responses.go reasoningPolicyOverride), which otherwise restores
+		// the caller's native thinking / effort from the Anthropic Messages ingress over ours.
+		ctx.SetValue(schemas.BifrostContextKeyReasoningPolicyOverride, out != req)
+	}
+	return out
+}
+
+func (p *RoutingPlugin) applyEffortPolicyToAttempt(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) *schemas.BifrostRequest {
 	policy := p.effortPolicy.Load()
 	if policy == nil || !policy.Enabled || ctx == nil || req == nil {
 		return req
@@ -487,13 +499,60 @@ func policyExtraParams(extra map[string]any) map[string]any {
 	for _, key := range conflictingExtraParams {
 		delete(out, key)
 	}
-	if oc, ok := out["output_config"].(map[string]any); ok {
-		delete(oc, "effort")
-		if len(oc) == 0 {
-			delete(out, "output_config")
+	if raw, ok := out["output_config"]; ok {
+		if oc, ok := jsonObjectOf(raw); ok {
+			delete(oc, "effort")
+			if len(oc) == 0 {
+				delete(out, "output_config")
+			} else {
+				out["output_config"] = oc
+			}
 		}
+		// A value that is not a JSON object cannot carry "effort"; it is left as it is.
 	}
 	return out
+}
+
+// jsonObjectOf returns v as a fresh map[string]any when it is, or encodes to, a JSON object:
+// map[string]any, map[string]string, json.RawMessage, []byte, a JSON string of an object, or any
+// struct/map the JSON encoder accepts. Numbers are kept exact (json.Number). The final request
+// merge (MergeExtraParamsIntoJSON) marshals whatever concrete type is stored, so normalizing every
+// shape here is what keeps a caller's output_config.effort from overriding the policy.
+func jsonObjectOf(v any) (map[string]any, bool) {
+	switch t := v.(type) {
+	case nil:
+		return nil, false
+	case map[string]any:
+		return t, true
+	case map[string]string:
+		out := make(map[string]any, len(t))
+		for k, val := range t {
+			out[k] = val
+		}
+		return out, true
+	}
+	var data []byte
+	switch t := v.(type) {
+	case json.RawMessage:
+		data = t
+	case []byte:
+		data = t
+	case string:
+		data = []byte(t)
+	default:
+		encoded, err := json.Marshal(t)
+		if err != nil {
+			return nil, false
+		}
+		data = encoded
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var out map[string]any
+	if err := dec.Decode(&out); err != nil || out == nil {
+		return nil, false
+	}
+	return out, true
 }
 
 // deepCopyJSONValue copies the JSON-shaped containers the converters can mutate: maps, slices and
@@ -506,6 +565,20 @@ func deepCopyJSONValue(v any) any {
 			out[k] = deepCopyJSONValue(val)
 		}
 		return out
+	case map[string]string:
+		out := make(map[string]string, len(t))
+		for k, val := range t {
+			out[k] = val
+		}
+		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(t))
+		for i, val := range t {
+			out[i], _ = deepCopyJSONValue(val).(map[string]any)
+		}
+		return out
+	case []string:
+		return append([]string(nil), t...)
 	case []any:
 		out := make([]any, len(t))
 		for i, val := range t {
@@ -542,6 +615,11 @@ func cloneWithEffort(req *schemas.BifrostRequest, native string, budget *int) *s
 				reasoning = *params.Reasoning
 			}
 			reasoning.Effort, reasoning.MaxTokens = schemas.Ptr(native), copyIntPtr(budget)
+			if budget != nil {
+				// A client thinking type ("between_tools") is checked before the budget by the
+				// Anthropic converters and would discard the policy's fixed budget.
+				reasoning.Type = nil
+			}
 			params.Reasoning = &reasoning
 		}
 		chat.Params = &params
@@ -562,6 +640,9 @@ func cloneWithEffort(req *schemas.BifrostRequest, native string, budget *int) *s
 				reasoning = *params.Reasoning
 			}
 			reasoning.Effort, reasoning.MaxTokens = schemas.Ptr(native), copyIntPtr(budget)
+			if budget != nil {
+				reasoning.Type = nil
+			}
 			params.Reasoning = &reasoning
 		}
 		responses.Params = &params

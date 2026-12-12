@@ -1117,3 +1117,15 @@ func TestClearContextForInternalRequestKeepsTheAnthropicStreamPromptUsageWitness
 		})
 	}
 }
+
+// TestClearContextForInternalRequestShedsReasoningPolicyOverride: the effort-policy override
+// (expertise fork) belongs to one attempt of the caller's request; a plugin-owned sub-request must
+// not inherit it.
+func TestClearContextForInternalRequestShedsReasoningPolicyOverride(t *testing.T) {
+	caller := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	caller.SetValue(schemas.BifrostContextKeyReasoningPolicyOverride, true)
+	internal := schemas.NewBifrostContext(caller, schemas.NoDeadline)
+	ClearContextForInternalRequest(internal)
+	assert.Nil(t, internal.Value(schemas.BifrostContextKeyReasoningPolicyOverride))
+	assert.Equal(t, true, caller.Value(schemas.BifrostContextKeyReasoningPolicyOverride))
+}

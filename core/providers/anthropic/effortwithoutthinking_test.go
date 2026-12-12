@@ -167,3 +167,45 @@ func TestMapBifrostEffortToAnthropicNeverEmitsAdaptive(t *testing.T) {
 		})
 	}
 }
+
+// TestReasoningPolicyOverrideSkipsNativeRestore pins the expertise-fork escape hatch used by the
+// routing plugin's effort policy: when BifrostContextKeyReasoningPolicyOverride is true for the
+// attempt, the egress neither restores the caller's recorded thinking (which treats a nil neutral
+// reasoning as "unchanged") nor re-applies the caller's recorded effort over the neutral one.
+// With the key false or absent, upstream behaviour is unchanged.
+func TestReasoningPolicyOverrideSkipsNativeRestore(t *testing.T) {
+	t.Parallel()
+	const sonnet55 = "claude-sonnet-5-5"
+	build := func(t *testing.T, override any, thinking *AnthropicThinking, rewrite func(*schemas.ResponsesParameters)) string {
+		ctx := effortTestCtx(t)
+		req := effortTestRequest(sonnet55, schemas.Ptr("max"), thinking)
+		bifrostReq := req.ToBifrostResponsesRequest(ctx)
+		require.NotNil(t, bifrostReq)
+		bifrostReq.Provider = schemas.Anthropic
+		rewrite(bifrostReq.Params)
+		if override != nil {
+			ctx.SetValue(schemas.BifrostContextKeyReasoningPolicyOverride, override)
+		}
+		body, err := BuildAnthropicResponsesRequestBody(ctx, bifrostReq, AnthropicRequestBuildConfig{Provider: schemas.Anthropic})
+		require.Nil(t, err)
+		return string(body)
+	}
+	clearReasoning := func(p *schemas.ResponsesParameters) { p.Reasoning = nil }
+	lowEffort := func(p *schemas.ResponsesParameters) {
+		p.Reasoning = &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr("low")}
+	}
+	betweenTools := &AnthropicThinking{Type: "between_tools"}
+
+	for _, override := range []any{nil, false} {
+		body := build(t, override, betweenTools, clearReasoning)
+		assert.Contains(t, body, `"thinking":{"type":"between_tools"}`, "override %v: upstream restore unchanged", override)
+	}
+	body := build(t, true, betweenTools, clearReasoning)
+	assert.NotContains(t, body, `"thinking"`, "override: nil reasoning stays nil")
+	assert.NotContains(t, body, `"effort"`)
+
+	body = build(t, nil, nil, lowEffort)
+	assert.Contains(t, body, `"effort":"max"`, "no override: the recorded caller effort wins (upstream behaviour)")
+	body = build(t, true, nil, lowEffort)
+	assert.Contains(t, body, `"effort":"low"`, "override: the neutral effort wins")
+}
