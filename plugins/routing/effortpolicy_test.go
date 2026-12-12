@@ -768,6 +768,105 @@ func TestEffortPolicyStripsPerMessageEffort(t *testing.T) {
 	}
 }
 
+// TestEffortPolicyThinkingTypeFollowsServingModel is review-4 F1: whether "between_tools" survives
+// a positive policy effort is decided with the capability of the model that SERVES the attempt
+// (canonical model after alias resolution, catalog overrides), not with the routing name.
+func TestEffortPolicyThinkingTypeFollowsServingModel(t *testing.T) {
+	policy := `{"version": 1, "enabled": true, "virtual_models": {"v": {"rungs": [{"model": "my-sonnet", "effort": "low"}, {"model": "claude-sonnet-5-5", "effort": "low"}, {"model": "claude-opus-5-5", "effort": "low"}]}}}`
+	plugin := newEffortTestPlugin(t, policy)
+	sonnetAlias := func(ctx *schemas.BifrostContext) {
+		ctx.SetValue(schemas.BifrostContextKeyResolvedAlias, &schemas.ResolvedAlias{Key: "my-sonnet",
+			Config: &schemas.AliasConfig{ModelID: "my-sonnet", ModelName: schemas.Ptr("claude-sonnet-5-5")}})
+	}
+	override := func(t *testing.T, model string, between bool) {
+		schemas.SetCapabilityResolver(func(_ schemas.ModelProvider, m string) *schemas.ModelCapabilities {
+			if m == model {
+				return &schemas.ModelCapabilities{SupportsBetweenToolsThinking: schemas.Ptr(between)}
+			}
+			return nil
+		})
+		t.Cleanup(func() { schemas.SetCapabilityResolver(nil) })
+	}
+	cases := []struct {
+		name, model string
+		setup       func(t *testing.T, ctx *schemas.BifrostContext)
+		thinking    string
+	}{
+		{"opaque alias of Sonnet 5.5 keeps between_tools", "my-sonnet", func(_ *testing.T, ctx *schemas.BifrostContext) { sonnetAlias(ctx) }, "between_tools"},
+		{"catalog disables between_tools on Sonnet 5.5", "claude-sonnet-5-5", func(t *testing.T, _ *schemas.BifrostContext) { override(t, "claude-sonnet-5-5", false) }, "adaptive"},
+		{"catalog enables between_tools on Opus 5.5", "claude-opus-5-5", func(t *testing.T, _ *schemas.BifrostContext) { override(t, "claude-opus-5-5", true) }, "between_tools"},
+		{"no override: Opus 5.5 takes adaptive", "claude-opus-5-5", func(*testing.T, *schemas.BifrostContext) {}, "adaptive"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+" chat", func(t *testing.T) {
+			ctx := effortCtx("v", false)
+			tc.setup(t, ctx)
+			caller := chatReq("anthropic", tc.model, nil)
+			caller.ChatRequest.Params.Reasoning = &schemas.ChatReasoning{Type: schemas.Ptr("between_tools"), Effort: schemas.Ptr("max")}
+			body := anthropicChatWire(t, ctx, hook(t, plugin, ctx, caller).ChatRequest)
+			assert.Equal(t, tc.thinking, jsonStr(body, "thinking.type"), "%s", body)
+			assert.Equal(t, "low", jsonStr(body, "output_config.effort"), "%s", body)
+		})
+		t.Run(tc.name+" responses", func(t *testing.T) {
+			ctx := effortCtx("v", false)
+			tc.setup(t, ctx)
+			caller := responsesReq("anthropic", tc.model, &schemas.ResponsesParametersReasoning{Type: schemas.Ptr("between_tools"), Effort: schemas.Ptr("max")})
+			caller.ResponsesRequest.Params.MaxOutputTokens = schemas.Ptr(16000)
+			body := anthropicResponsesWire(t, ctx, hook(t, plugin, ctx, caller).ResponsesRequest)
+			assert.Equal(t, tc.thinking, jsonStr(body, "thinking.type"), "%s", body)
+			assert.Equal(t, "low", jsonStr(body, "output_config.effort"), "%s", body)
+		})
+	}
+}
+
+// TestEffortPolicyBudgetFitsMaxTokens is review-4 F2: a policy budget is fitted below the effective
+// max_tokens and never raises it; when even the 1024 minimum cannot fit, the attempt goes without
+// thinking (and one routing log line says so).
+func TestEffortPolicyBudgetFitsMaxTokens(t *testing.T) {
+	plugin := newEffortTestPlugin(t, testEffortPolicyJSON) // "budget": Haiku medium, thinking_budget 4096
+	cases := []struct {
+		maxTokens int
+		budget    float64 // 0 = no thinking sent
+	}{
+		{16000, 4096}, // fits as configured
+		{4097, 4096},  // just above: unchanged
+		{4096, 4095},  // at: max_tokens-1
+		{2048, 2047},  // below: max_tokens-1
+		{1025, 1024},  // smallest max_tokens that still fits the 1024 minimum
+		{1024, 0},     // the minimum cannot fit: no thinking
+		{800, 0},
+	}
+	for _, tc := range cases {
+		check := func(t *testing.T, ctx *schemas.BifrostContext, body []byte) {
+			assert.EqualValues(t, tc.maxTokens, jsonNum(body, "max_tokens"), "max_tokens is never raised: %s", body)
+			if tc.budget == 0 {
+				assert.False(t, jsonHas(body, "thinking"), "no thinking when 1024 cannot fit: %s", body)
+				found := false
+				for _, e := range ctx.GetRoutingEngineLogs() {
+					found = found || strings.Contains(e.Message, "thinking dropped for this attempt")
+				}
+				assert.True(t, found, "one log line for the dropped thinking")
+				return
+			}
+			assert.Equal(t, "enabled", jsonStr(body, "thinking.type"), "%s", body)
+			assert.EqualValues(t, tc.budget, jsonNum(body, "thinking.budget_tokens"), "%s", body)
+			assert.Less(t, jsonNum(body, "thinking.budget_tokens"), jsonNum(body, "max_tokens"), "%s", body)
+		}
+		t.Run(fmt.Sprintf("chat max_tokens=%d", tc.maxTokens), func(t *testing.T) {
+			caller := chatReq("anthropic", "claude-haiku-4-5", nil)
+			caller.ChatRequest.Params.MaxCompletionTokens = schemas.Ptr(tc.maxTokens)
+			ctx := effortCtx("budget", true)
+			check(t, ctx, anthropicChatWire(t, ctx, hook(t, plugin, ctx, caller).ChatRequest))
+		})
+		t.Run(fmt.Sprintf("responses max_tokens=%d", tc.maxTokens), func(t *testing.T) {
+			caller := responsesReq("anthropic", "claude-haiku-4-5", nil)
+			caller.ResponsesRequest.Params.MaxOutputTokens = schemas.Ptr(tc.maxTokens)
+			ctx := effortCtx("budget", true)
+			check(t, ctx, anthropicResponsesWire(t, ctx, hook(t, plugin, ctx, caller).ResponsesRequest))
+		})
+	}
+}
+
 func TestEffortPolicyBudgetBeatsClientThinkingType(t *testing.T) {
 	plugin := newEffortTestPlugin(t, testEffortPolicyJSON)
 

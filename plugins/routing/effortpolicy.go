@@ -707,15 +707,15 @@ func deepCopyJSONValue(v any) any {
 // cloneWithEffort copies the request, its inner request, Params, Reasoning and ExtraParams, and
 // writes the effort into the copy. The incoming objects are never modified: core shares them
 // across attempts. "omit" removes the whole reasoning object from the copy.
-// keepThinkingType reports whether the caller's thinking type survives on this attempt. Only
-// "between_tools" exists today. It is kept for a positive effort without a fixed budget on a model
-// that accepts it (Sonnet 5.5 by name); everywhere else it is cleared, so Opus takes its adaptive
-// path and Haiku derives a budget from the effort instead of falling back to disabled thinking.
-// none/off clear it too (the policy turns reasoning off), and so does a fixed budget, which the
-// Anthropic converters would otherwise discard in favour of the type.
-func keepThinkingType(thinkingType *string, native string, budget *int, model string) bool {
-	return thinkingType != nil && *thinkingType == "between_tools" && budget == nil &&
-		!disablesReasoning(native) && anthropic.DefaultSupportsBetweenToolsThinking(model)
+// keepThinkingType reports whether the caller's thinking type survives on the attempt copy. Only
+// "between_tools" exists today. The plugin clears it where the policy alone decides: none/off (the
+// policy turns reasoning off) and a fixed budget (which the converters would discard in favour of
+// the type). For a positive effort it is kept here, and the Anthropic egress decides per model
+// with the capability of the model that serves the attempt (canonical model after alias
+// resolution, catalog overrides; core/providers/anthropic policyReasoningForModel), because the
+// plugin runs before the alias is resolved and only sees the routing name.
+func keepThinkingType(thinkingType *string, native string, budget *int) bool {
+	return thinkingType != nil && *thinkingType == "between_tools" && budget == nil && !disablesReasoning(native)
 }
 
 // policyInput copies a Responses input when a system/developer item carries a per-message
@@ -769,7 +769,7 @@ func cloneWithEffort(req *schemas.BifrostRequest, native string, budget *int) *s
 				reasoning = *params.Reasoning
 			}
 			reasoning.Effort, reasoning.MaxTokens = schemas.Ptr(native), copyIntPtr(budget)
-			if !keepThinkingType(reasoning.Type, native, budget, chat.Model) {
+			if !keepThinkingType(reasoning.Type, native, budget) {
 				reasoning.Type = nil
 			}
 			params.Reasoning = &reasoning
@@ -793,7 +793,7 @@ func cloneWithEffort(req *schemas.BifrostRequest, native string, budget *int) *s
 				reasoning = *params.Reasoning
 			}
 			reasoning.Effort, reasoning.MaxTokens = schemas.Ptr(native), copyIntPtr(budget)
-			if !keepThinkingType(reasoning.Type, native, budget, responses.Model) {
+			if !keepThinkingType(reasoning.Type, native, budget) {
 				reasoning.Type = nil
 			}
 			params.Reasoning = &reasoning

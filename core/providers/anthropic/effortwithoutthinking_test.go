@@ -209,3 +209,55 @@ func TestReasoningPolicyOverrideSkipsNativeRestore(t *testing.T) {
 	body = build(t, true, nil, lowEffort)
 	assert.Contains(t, body, `"effort":"low"`, "override: the neutral effort wins")
 }
+
+// TestPolicyThinkingHelpersOnlyActUnderOverride pins the two expertise-fork helpers used by the
+// effort policy: without BifrostContextKeyReasoningPolicyOverride the converters behave as upstream
+// (between_tools fallback on a model without it; a caller budget at max_tokens forwarded verbatim),
+// and with it the type follows the serving model's capability and the budget is fitted below
+// max_tokens, or thinking is dropped when the 1024 minimum cannot fit.
+func TestPolicyThinkingHelpersOnlyActUnderOverride(t *testing.T) {
+	t.Parallel()
+	haiku := func(override bool, maxTokens, budget int) string {
+		ctx := effortTestCtx(t)
+		if override {
+			ctx.SetValue(schemas.BifrostContextKeyReasoningPolicyOverride, true)
+		}
+		req := &schemas.BifrostChatRequest{
+			Provider: schemas.Anthropic,
+			Model:    "claude-haiku-4-5",
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+			Params: &schemas.ChatParameters{
+				MaxCompletionTokens: schemas.Ptr(maxTokens),
+				Reasoning:           &schemas.ChatReasoning{Effort: schemas.Ptr("medium"), MaxTokens: schemas.Ptr(budget)},
+			},
+		}
+		body, err := BuildAnthropicChatRequestBody(ctx, req, AnthropicRequestBuildConfig{Provider: schemas.Anthropic})
+		require.Nil(t, err)
+		return string(body)
+	}
+	assert.Contains(t, haiku(false, 2048, 4096), `"budget_tokens":4096`, "no override: upstream forwards the caller budget verbatim")
+	assert.Contains(t, haiku(true, 2048, 4096), `"budget_tokens":2047`, "override: fitted below max_tokens")
+	assert.NotContains(t, haiku(true, 1024, 4096), `"thinking"`, "override: no room for the minimum, no thinking")
+	assert.Contains(t, haiku(true, 1024, 4096), `"max_tokens":1024`, "max_tokens is never raised")
+
+	opus := func(override bool) string {
+		ctx := effortTestCtx(t)
+		if override {
+			ctx.SetValue(schemas.BifrostContextKeyReasoningPolicyOverride, true)
+		}
+		req := &schemas.BifrostChatRequest{
+			Provider: schemas.Anthropic,
+			Model:    "claude-opus-5-5",
+			Input:    []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: schemas.Ptr("hi")}}},
+			Params: &schemas.ChatParameters{
+				MaxCompletionTokens: schemas.Ptr(4096),
+				Reasoning:           &schemas.ChatReasoning{Effort: schemas.Ptr("low"), Type: schemas.Ptr("between_tools")},
+			},
+		}
+		body, err := BuildAnthropicChatRequestBody(ctx, req, AnthropicRequestBuildConfig{Provider: schemas.Anthropic})
+		require.Nil(t, err)
+		return string(body)
+	}
+	assert.NotContains(t, opus(false), `"adaptive"`, "no override: upstream between_tools fallback")
+	assert.Contains(t, opus(true), `"type":"adaptive"`, "override: Opus takes its adaptive path")
+}
