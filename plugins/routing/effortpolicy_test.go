@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -220,7 +221,10 @@ func TestParseEffortPolicyRejects(t *testing.T) {
 		"bad gate then good gate": `{"version": 1, "enabled": true, "gate_header": "x y", "gate_header": "x-ait", "virtual_models": {}}`,
 		"case-folded gate":        `{"version": 1, "enabled": true, "Gate_Header": null, "gate_header": "x-ait", "virtual_models": {}}`,
 		"rungs overwrite skip":    `{"version": 1, "virtual_models": {"a": {"rungs": [{"model": "m", "skip": true}], "rungs": [{"model": "m"}]}}}`,
-		"duplicate virtual model": `{"version": 1, "virtual_models": {"a": {"rungs": []}, "A": {"rungs": []}}}`,
+		"duplicate virtual model": `{"version": 1, "virtual_models": {"a": {"rungs": []}, "a": {"rungs": []}}}`,
+		"long s folds to s":       `{"verſion": 0, "version": 1, "virtual_models": {}}`,
+		"kelvin folds to k":       vm(`{"model": "m", "s\u212aip": true, "skip": false}`),
+		"case-folded map field":   `{"version": 1, "virtual_models": {}, "Virtual_Models": {}}`,
 		"duplicate in rung":       vm(`{"model": "m", "effort": "hgh", "effort": "low"}`),
 		"duplicate levels key":    vm(`{"model": "m", "levels": {"high": "low", "high": "medium"}}`),
 		"duplicate top level":     `{"version": 1, "version": 1, "virtual_models": {}}`,
@@ -239,6 +243,68 @@ func TestParseEffortPolicyRejects(t *testing.T) {
 	_, err = ParseEffortPolicy([]byte(`{"version": 1, "provider_aliases": {"cx": "chatgpt", "cp": "chatgpt"}, "virtual_models": {"a": {"rungs": [
 	  {"provider": "cx", "model": "terra"}, {"provider": "cp", "model": "terra"}]}}}`))
 	assert.NoError(t, err)
+}
+
+// TestDuplicateScanMatchesDecoderFolding is review-4 F3: the duplicate scan must reject a pair of
+// struct member names exactly when encoding/json would bind both to the same field. The Go decoder
+// is the oracle: a struct whose only field is tagged <field> (built with reflect), decoded from
+// {"<other>": 7}; the pair binds when the field comes out set.
+func TestDuplicateScanMatchesDecoderFolding(t *testing.T) {
+	pairs := [][2]string{
+		{"version", "version"}, {"version", "VERSION"}, {"version", "Version"}, {"version", "verſion"},
+		{"version", "VERſION"}, {"gate_header", "Gate_Header"}, {"skip", "s\u212aip"}, {"skip", "S\u212aIP"},
+		{"model", "modeL"}, {"model", "models"}, {"model", "mode1"}, {"enabled", "énabled"},
+		{"rungs", "rungſ"}, {"cap", "CAP"}, {"cap", "çap"}, {"effort", "EFFORT"}, {"levels", "levelſ"},
+	}
+	sawBind, sawApart := false, false
+	for _, pair := range pairs {
+		field, otherJSON := pair[0], `"`+pair[1]+`"`
+		var other string
+		require.NoError(t, json.Unmarshal([]byte(otherJSON), &other))
+
+		typ := reflect.StructOf([]reflect.StructField{{
+			Name: "F", Type: reflect.TypeOf((*int)(nil)), Tag: reflect.StructTag(`json:"` + field + `"`),
+		}})
+		v := reflect.New(typ)
+		require.NoError(t, json.Unmarshal([]byte(`{`+otherJSON+`: 7}`), v.Interface()))
+		binds := !v.Elem().Field(0).IsNil()
+
+		doc := `{"` + field + `": 1, ` + otherJSON + `: 2}`
+		err := walkJSONValue(json.NewDecoder(strings.NewReader(doc)), "$", false)
+		if binds {
+			sawBind = true
+			assert.Error(t, err, "%q vs %q: the decoder binds both, the scan must reject", field, other)
+		} else {
+			sawApart = true
+			assert.NoError(t, err, "%q vs %q: the decoder keeps them apart, the scan must accept", field, other)
+		}
+	}
+	assert.True(t, sawBind && sawApart, "the oracle exercised both outcomes")
+}
+
+// TestDuplicateScanIdentifierMapsAreCaseSensitive is review-4 F5: virtual model names (and the other
+// identifier maps) are looked up case-sensitively, so case-distinct keys are two entries; only exact
+// duplicates are rejected there.
+func TestDuplicateScanIdentifierMapsAreCaseSensitive(t *testing.T) {
+	policy := mustParseEffortPolicy(t, `{"version": 1, "enabled": true,
+	  "provider_aliases": {"cx": "chatgpt", "CX": "chatgpt"},
+	  "virtual_models": {
+	    "heavy": {"rungs": [{"model": "m", "effort": "low"}]},
+	    "Heavy": {"rungs": [{"model": "m", "effort": "high"}]}}}`)
+	assert.Len(t, policy.VirtualModels, 2)
+	plugin := newEffortTestPlugin(t, "")
+	plugin.setEffortPolicy(policy)
+	assert.Equal(t, "low", chatEffort(hook(t, plugin, effortCtx("heavy", false), chatReq("p", "m", nil))))
+	assert.Equal(t, "high", chatEffort(hook(t, plugin, effortCtx("Heavy", false), chatReq("p", "m", nil))))
+
+	for name, dup := range map[string]string{
+		"exact virtual model":  `{"version": 1, "virtual_models": {"heavy": {"rungs": []}, "heavy": {"rungs": []}}}`,
+		"exact provider alias": `{"version": 1, "provider_aliases": {"cx": "a", "cx": "b"}, "virtual_models": {}}`,
+		"struct inside a map":  `{"version": 1, "virtual_models": {"heavy": {"rungs": [], "Rungs": []}}}`,
+	} {
+		_, err := ParseEffortPolicy([]byte(dup))
+		assert.Error(t, err, name)
+	}
 }
 
 func TestLoadEffortPolicyFromEnv(t *testing.T) {

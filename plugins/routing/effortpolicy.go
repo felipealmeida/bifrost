@@ -28,6 +28,8 @@ import (
 	"io"
 	"os"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -252,17 +254,56 @@ func (vm *EffortVirtualModel) validateRung(rung *EffortRung) error {
 	return nil
 }
 
-// rejectDuplicateMembers walks the whole document and fails on an object with two members whose
-// names are equal or equal under case folding (the way encoding/json matches struct fields). It
-// applies to every object, map-valued ones included (virtual_models, levels, provider_aliases),
-// so "heavy" and "Heavy" cannot both be policies either.
+// rejectDuplicateMembers walks the whole document and fails on duplicate object members before
+// struct decoding, because encoding/json keeps the LAST of duplicates and so would let a bad value
+// followed by a good one pass validation.
+//
+//   - Struct objects (the policy, a virtual model, a rung): two names that encoding/json would bind
+//     to the same field are duplicates. The comparison is jsonFoldName, the same folding the decoder
+//     applies (ASCII case plus Unicode simple folding: "verſion" binds to "version", the Kelvin sign
+//     to "k").
+//   - Identifier maps (virtual_models, provider_aliases, levels): only EXACT duplicates are rejected.
+//     Their keys are looked up case-sensitively at runtime, so "Heavy" and "heavy" are two entries.
 func rejectDuplicateMembers(data []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	return walkJSONValue(dec, "$")
+	return walkJSONValue(dec, "$", false)
 }
 
-func walkJSONValue(dec *json.Decoder, path string) error {
+// identifierMapFields are the struct members whose value is a map keyed by identifiers.
+var identifierMapFields = map[string]bool{
+	jsonFoldName("virtual_models"):   true,
+	jsonFoldName("provider_aliases"): true,
+	jsonFoldName("levels"):           true,
+}
+
+// jsonFoldName folds a member name the way encoding/json does when it matches a struct field
+// (encoding/json fold.go appendFoldedName: ASCII upper-casing, and for other runes the smallest
+// rune of the unicode.SimpleFold orbit).
+func jsonFoldName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if r < utf8.RuneSelf {
+			if 'a' <= r && r <= 'z' {
+				r -= 'a' - 'A'
+			}
+			b.WriteRune(r)
+			continue
+		}
+		for {
+			r2 := unicode.SimpleFold(r)
+			if r2 <= r {
+				r = r2
+				break
+			}
+			r = r2
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func walkJSONValue(dec *json.Decoder, path string, isMap bool) error {
 	tok, err := dec.Token()
 	if err != nil {
 		return err
@@ -280,18 +321,22 @@ func walkJSONValue(dec *json.Decoder, path string) error {
 				return err
 			}
 			key, _ := keyTok.(string)
-			folded := strings.ToLower(key)
-			if prev, dup := seen[folded]; dup {
+			compare := key
+			if !isMap {
+				compare = jsonFoldName(key)
+			}
+			if prev, dup := seen[compare]; dup {
 				return fmt.Errorf("duplicate member %q (and %q) in %s", key, prev, path)
 			}
-			seen[folded] = key
-			if err := walkJSONValue(dec, path+"."+key); err != nil {
+			seen[compare] = key
+			childIsMap := !isMap && identifierMapFields[jsonFoldName(key)]
+			if err := walkJSONValue(dec, path+"."+key, childIsMap); err != nil {
 				return err
 			}
 		}
 	case '[':
 		for i := 0; dec.More(); i++ {
-			if err := walkJSONValue(dec, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+			if err := walkJSONValue(dec, fmt.Sprintf("%s[%d]", path, i), false); err != nil {
 				return err
 			}
 		}
