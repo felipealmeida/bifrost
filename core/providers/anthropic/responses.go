@@ -887,6 +887,21 @@ func anthropicNativeRequestSurfaceFrom(ctx *schemas.BifrostContext) (anthropicNa
 	return surface, ok
 }
 
+// ShedNativeWitnesses hides this provider's recorded caller-request witnesses (the native request
+// surface and the native effort) on ctx, so a plugin-owned internal sub-request built on a context
+// derived from the caller's does not inherit the caller's thinking or effort. Values set on the
+// parent are left untouched. Called by core's ClearContextForInternalRequest (expertise fork:
+// the native effort key is provider-private, so core cannot clear it by name).
+func ShedNativeWitnesses(ctx *schemas.BifrostContext) {
+	if ctx == nil {
+		return
+	}
+	// SetValue (not ClearValue) shadows the parent's value even on a fresh child whose own value
+	// map is still unallocated; the readers' type assertions treat nil as no witness.
+	ctx.SetValue(anthropicNativeRequestSurfaceKey, nil)
+	ctx.SetValue(anthropicNativeEffortKey, nil)
+}
+
 // reasoningPolicyOverride reports that a policy (the routing plugin's effort policy, expertise
 // fork) wrote this attempt's reasoning. The routing plugin sets the key on every attempt it sees,
 // true or false, so a value never carries over from one fallback attempt to the next. While it is

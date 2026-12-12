@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/mcp"
 	"github.com/maximhq/bifrost/core/network"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -547,6 +548,9 @@ func ClearContextForInternalRequest(ctx *schemas.BifrostContext) {
 	// allocates the map, so it has to come first. The egress type assertion treats
 	// the nil it parks here as no witness at all.
 	ctx.SetValue(schemas.BifrostContextKeyAnthropicNativeRequestSurface, nil)
+	// Expertise fork: also shed the provider-private native effort witness (it was inherited
+	// before), and the per-attempt effort-policy override.
+	anthropic.ShedNativeWitnesses(ctx)
 	ctx.ClearValue(schemas.BifrostContextKeyReasoningPolicyOverride)
 	// Key routing.
 	ctx.ClearValue(schemas.BifrostContextKeyGovernanceIncludeOnlyKeys)
