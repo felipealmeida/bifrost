@@ -2,6 +2,7 @@ package openai
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -9,10 +10,15 @@ import (
 )
 
 func TestSetKVSessionHeaders(t *testing.T) {
-	both := map[string]string{
-		"x-session-id":        "ses_abc",
-		"x-parent-session-id": "ses_parent",
+	// OpenCode V2 child (subagent) request: the real id in x-opencode-session-id,
+	// the root id in x-session-id / x-session-affinity / x-parent-session-id.
+	child := map[string]string{
+		"x-opencode-session-id": "ses_child",
+		"x-session-id":          "ses_parent",
+		"x-session-affinity":    "ses_parent",
+		"x-parent-session-id":   "ses_parent",
 	}
+	oversized := strings.Repeat("a", schemas.MaxSessionIDLength+1)
 
 	tests := []struct {
 		name         string
@@ -24,27 +30,70 @@ func TestSetKVSessionHeaders(t *testing.T) {
 		wantParent   string
 	}{
 		{
-			name:        "kv router with both headers",
+			name:        "child request sends the real session id, not the parent",
 			provider:    "qwen-kv-router",
-			clientHdrs:  both,
-			wantSession: "ses_abc",
+			clientHdrs:  child,
+			wantSession: "ses_child",
 			wantParent:  "ses_parent",
 		},
 		{
-			name:        "kv router with only session id",
+			name:     "root request with all ids equal",
+			provider: "qwen-kv-router",
+			clientHdrs: map[string]string{
+				"x-opencode-session-id": "ses_root",
+				"x-session-id":          "ses_root",
+				"x-session-affinity":    "ses_root",
+			},
+			wantSession: "ses_root",
+		},
+		{
+			name:        "value is trimmed",
 			provider:    "qwen-kv-router",
-			clientHdrs:  map[string]string{"x-session-id": "ses_abc"},
-			wantSession: "ses_abc",
+			clientHdrs:  map[string]string{"x-opencode-session-id": "  ses_child  "},
+			wantSession: "ses_child",
+		},
+		{
+			name:     "oversized x-opencode-session-id sets nothing, never the parent id",
+			provider: "qwen-kv-router",
+			clientHdrs: map[string]string{
+				"x-opencode-session-id": oversized,
+				"x-session-id":          "ses_parent",
+				"x-session-affinity":    "ses_parent",
+			},
+		},
+		{
+			name:     "blank x-opencode-session-id sets nothing",
+			provider: "qwen-kv-router",
+			clientHdrs: map[string]string{
+				"x-opencode-session-id": "   ",
+				"x-session-id":          "ses_parent",
+			},
+		},
+		{
+			name:       "x-session-id alone is not used",
+			provider:   "qwen-kv-router",
+			clientHdrs: map[string]string{"x-session-id": "ses_parent"},
+		},
+		{
+			name:       "x-session-affinity alone is not used",
+			provider:   "qwen-kv-router",
+			clientHdrs: map[string]string{"x-session-affinity": "ses_parent"},
+		},
+		{
+			name:       "parent header still mapped without a session id",
+			provider:   "qwen-kv-router",
+			clientHdrs: map[string]string{"x-parent-session-id": "ses_parent"},
+			wantParent: "ses_parent",
 		},
 		{
 			name:       "openai provider does not leak",
 			provider:   "openai",
-			clientHdrs: both,
+			clientHdrs: child,
 		},
 		{
 			name:       "teamclaude provider does not leak",
 			provider:   "teamclaude-canary",
-			clientHdrs: both,
+			clientHdrs: child,
 		},
 		{
 			name:         "no request headers in ctx",
@@ -55,41 +104,22 @@ func TestSetKVSessionHeaders(t *testing.T) {
 			name:     "empty values are not set",
 			provider: "qwen-kv-router",
 			clientHdrs: map[string]string{
-				"x-session-id":        "",
-				"x-parent-session-id": "",
+				"x-opencode-session-id": "",
+				"x-parent-session-id":   "",
 			},
 		},
 		{
 			name:        "pre-existing value is overwritten",
 			provider:    "qwen-kv-router",
-			clientHdrs:  both,
+			clientHdrs:  child,
 			preset:      map[string]string{"x-kv-session-id": "stale", "x-kv-parent-session-id": "stale"},
-			wantSession: "ses_abc",
+			wantSession: "ses_child",
 			wantParent:  "ses_parent",
 		},
 		{
-			name:        "pre-existing value kept when source is empty",
+			name:        "pre-existing value kept when the source is invalid",
 			provider:    "qwen-kv-router",
-			clientHdrs:  map[string]string{"x-session-id": ""},
-			preset:      map[string]string{"x-kv-session-id": "keep"},
-			wantSession: "keep",
-		},
-		{
-			name:        "falls back to x-session-affinity when x-session-id is absent",
-			provider:    "qwen-kv-router",
-			clientHdrs:  map[string]string{"x-session-affinity": "oc-1"},
-			wantSession: "oc-1",
-		},
-		{
-			name:        "x-session-id wins over x-session-affinity",
-			provider:    "qwen-kv-router",
-			clientHdrs:  map[string]string{"x-session-id": "ses_abc", "x-session-affinity": "oc-1"},
-			wantSession: "ses_abc",
-		},
-		{
-			name:        "empty x-session-affinity keeps the pre-set value",
-			provider:    "qwen-kv-router",
-			clientHdrs:  map[string]string{"x-session-affinity": ""},
+			clientHdrs:  map[string]string{"x-opencode-session-id": oversized, "x-session-id": "ses_parent"},
 			preset:      map[string]string{"x-kv-session-id": "keep"},
 			wantSession: "keep",
 		},
@@ -99,11 +129,6 @@ func TestSetKVSessionHeaders(t *testing.T) {
 			noHeadersCtx: true,
 			preset:       map[string]string{"x-kv-session-id": "keep"},
 			wantSession:  "keep",
-		},
-		{
-			name:       "non-kv provider never maps x-session-affinity",
-			provider:   "openai",
-			clientHdrs: map[string]string{"x-session-affinity": "oc-1"},
 		},
 	}
 
@@ -144,34 +169,21 @@ func TestSetKVSessionHeaders(t *testing.T) {
 	}
 }
 
+// The lowercased request-headers map in a real BifrostContext, as the HTTP
+// transport builds it (lib/ctx.go), carries the child id through.
 func TestSetKVSessionHeadersWithBifrostContext(t *testing.T) {
 	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
 	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
-		"x-session-id": "ses_abc",
+		"x-opencode-session-id": "ses_child",
+		"x-session-id":          "ses_parent",
+		"x-session-affinity":    "ses_parent",
 	})
 	req := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(req)
 
 	setKVSessionHeaders(ctx, req, kvRouterProviderName)
 
-	if got := string(req.Header.Peek("x-kv-session-id")); got != "ses_abc" {
-		t.Errorf("x-kv-session-id = %q; want %q", got, "ses_abc")
-	}
-}
-
-// The fallback must work through the real context type too: OpenCode sends
-// x-session-affinity without an x-session-id of its own.
-func TestSetKVSessionHeadersWithBifrostContextAffinityFallback(t *testing.T) {
-	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
-	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{
-		"x-session-affinity": "oc-1",
-	})
-	req := fasthttp.AcquireRequest()
-	defer fasthttp.ReleaseRequest(req)
-
-	setKVSessionHeaders(ctx, req, kvRouterProviderName)
-
-	if got := string(req.Header.Peek("x-kv-session-id")); got != "oc-1" {
-		t.Errorf("x-kv-session-id = %q; want %q", got, "oc-1")
+	if got := string(req.Header.Peek("x-kv-session-id")); got != "ses_child" {
+		t.Errorf("x-kv-session-id = %q; want %q", got, "ses_child")
 	}
 }

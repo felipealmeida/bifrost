@@ -1045,20 +1045,23 @@ func timedExtractResponseHeaders(ctx *schemas.BifrostContext, resp *fasthttp.Res
 const kvRouterProviderName schemas.ModelProvider = "qwen-kv-router"
 
 // setKVSessionHeaders maps the client's conversation identity to the KV router:
-// x-session-id wins, with OpenCode's x-session-affinity as fallback, into
-// x-kv-session-id, and x-parent-session-id into x-kv-parent-session-id. It does
-// nothing for any other provider, so session ids never leak to third-party
-// upstreams, and with neither header present a pre-set x-kv-session-id stays.
+// x-opencode-session-id into x-kv-session-id, and x-parent-session-id into
+// x-kv-parent-session-id. It does nothing for any other provider, so session
+// ids never leak to third-party upstreams.
+//
+// Only x-opencode-session-id is used. OpenCode V2 puts the real session id
+// there, while x-session-id and x-session-affinity carry the root session id
+// for every subagent (cloud prompt-cache affinity). The router keys KV
+// residency, locking and slot affinity by x-kv-session-id, so the root id made
+// all subagents of a root share one router session. A missing or invalid
+// (schemas.NormalizeSessionID) value sets nothing: the router then runs the
+// request without a session, and a pre-set x-kv-session-id stays.
 func setKVSessionHeaders(ctx context.Context, req *fasthttp.Request, providerName schemas.ModelProvider) {
 	if providerName != kvRouterProviderName {
 		return
 	}
 	clientHeaders, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
-	sessionID := clientHeaders["x-session-id"]
-	if sessionID == "" {
-		sessionID = clientHeaders["x-session-affinity"]
-	}
-	if sessionID != "" {
+	if sessionID, ok := schemas.NormalizeSessionID(clientHeaders["x-opencode-session-id"]); ok {
 		req.Header.Set("x-kv-session-id", sessionID)
 	}
 	if v := clientHeaders["x-parent-session-id"]; v != "" {
