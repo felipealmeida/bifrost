@@ -12,6 +12,7 @@ package routing
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -115,6 +116,16 @@ type RoutingPlugin struct {
 	// /v1/responses; it stays nil until wired, in which case no fallback runs.
 	responsesRequestExecutor atomic.Pointer[ResponsesRequestExecutor]
 	decisionRequestExecutor  atomic.Pointer[DecisionRequestExecutor]
+
+	// weekly orders a matched rule's per-provider group by weekly quota reset. Nil when
+	// BIFROST_WEEKLY_QUOTA_CONFIG is unset, disabled or invalid; the request path then pays one
+	// nil check. weeklyCancel and weeklyWG stop and wait for its poll goroutine in Cleanup.
+	weekly       *weeklyQuotaTracker
+	weeklyCancel context.CancelFunc
+	weeklyWG     sync.WaitGroup
+	// weeklyOrderSig maps a rule name to its last "order|staticReason", so a change of a rule's
+	// weekly-reset order is logged once instead of on every request.
+	weeklyOrderSig sync.Map
 }
 
 // Init initializes and returns a routing plugin instance.
@@ -215,6 +226,9 @@ func InitFromStore(
 			registry.Run(registryCtx)
 		}()
 	}
+
+	// Before the analyzer config: its failure path runs Cleanup, which stops this goroutine too.
+	plugin.startWeeklyQuota()
 
 	var analyzerOverride *complexity.AnalyzerConfig
 	if config != nil {
@@ -427,9 +441,16 @@ func (p *RoutingPlugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas
 		return nil
 	}
 
-	if _, err := p.applyRoutingRules(ctx, req, scope); err != nil {
+	// Whether the caller named a provider is read before the rules rewrite the request. The HTTP
+	// transports leave the provider empty for an unprefixed model (ParseModelString with no
+	// default), which is the same signal core session affinity reads.
+	incomingProvider, _, _ := req.GetRequestFields()
+
+	decision, err := p.applyRoutingRules(ctx, req, scope)
+	if err != nil {
 		return err
 	}
+	p.maybeApplyWeeklyOrder(ctx, req, decision, incomingProvider)
 
 	_, routedModel, _ := req.GetRequestFields()
 
@@ -583,6 +604,96 @@ func (p *RoutingPlugin) applyRoutingRules(ctx *schemas.BifrostContext, req *sche
 	return decision, nil
 }
 
+// startWeeklyQuota turns on weekly-reset ordering when BIFROST_WEEKLY_QUOTA_CONFIG names an
+// enabled config. A bad config is logged once and leaves the feature off; it never fails Init.
+func (p *RoutingPlugin) startWeeklyQuota() {
+	cfg, err := loadWeeklyQuotaConfig(os.Getenv, os.ReadFile)
+	if err != nil {
+		p.logger.Error("[Routing] weekly quota preference disabled: %v", err)
+		return
+	}
+	if cfg == nil {
+		return
+	}
+	t := newWeeklyQuotaTracker(cfg, p.logger)
+	ctx, cancel := context.WithCancel(context.Background())
+	p.weekly = t
+	p.weeklyCancel = cancel
+	p.weeklyWG.Add(1)
+	go func() {
+		defer p.weeklyWG.Done()
+		t.run(ctx)
+	}()
+	p.logger.Info("[Routing] weekly quota preference enabled for %d providers", len(cfg.Providers))
+}
+
+// maybeApplyWeeklyOrder is the request-path gate of weekly-reset ordering. With the feature off
+// it is one nil check and allocates nothing. A request that named its provider is left alone,
+// as core session affinity does.
+func (p *RoutingPlugin) maybeApplyWeeklyOrder(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, decision *rules.Decision, incomingProvider schemas.ModelProvider) {
+	if p.weekly == nil || decision == nil || incomingProvider != "" {
+		return
+	}
+	p.applyWeeklyOrder(ctx, req, decision)
+}
+
+// applyWeeklyOrder reorders the matched rule's per-provider group ([primary] + fallbacks) by
+// weekly quota reset (see orderByWeeklyReset). Chains with a pinned key, on the target or on any
+// fallback, keep the rule order: a pin names one credential on purpose. Chains holding an
+// inferred fallback are left alone too: core reads Fallback.Inferred off the first fallback to
+// decide whether a caller-fault error may fall back, so promoting a route across that boundary
+// would change the semantics of the chain, not only its order. A rule chain is never inferred at
+// this point (the model-catalog resolver that infers fallbacks runs after routing).
+func (p *RoutingPlugin) applyWeeklyOrder(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, decision *rules.Decision) {
+	if decision.KeyID != "" {
+		return
+	}
+	provider, model, fallbacks := req.GetRequestFields()
+	for i := range fallbacks {
+		if fallbacks[i].KeyID != "" || fallbacks[i].Inferred {
+			return
+		}
+	}
+	chain := make([]weeklyRoute, 0, len(fallbacks)+1)
+	chain = append(chain, weeklyRoute{Provider: provider, Model: model})
+	for _, fb := range fallbacks {
+		chain = append(chain, weeklyRoute{Provider: fb.Provider, Model: fb.Model})
+	}
+
+	snap := p.weekly.quotas()
+	out, changed, order, staticReason := orderByWeeklyReset(chain, snap.quotas, snap.tie)
+	if order == "" {
+		return
+	}
+
+	status := "unchanged"
+	switch {
+	case staticReason != "":
+		status = "static: " + staticReason
+	case changed:
+		status = "changed"
+		req.SetProvider(out[0].Provider)
+		req.SetModel(out[0].Model)
+		reordered := make([]schemas.Fallback, 0, len(out)-1)
+		for _, r := range out[1:] {
+			reordered = append(reordered, schemas.Fallback{Provider: r.Provider, Model: r.Model, KeyID: r.KeyID})
+		}
+		req.SetFallbacks(reordered)
+	}
+	// Concatenation, not Sprintf: one allocation instead of boxing every argument.
+	ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelInfo, "Rule '"+decision.MatchedRuleName+"': weekly-reset order "+order+" ("+status+")")
+
+	sig := order + "|" + staticReason
+	if prev, ok := p.weeklyOrderSig.Load(decision.MatchedRuleName); !ok || prev.(string) != sig {
+		p.weeklyOrderSig.Store(decision.MatchedRuleName, sig)
+		if staticReason != "" {
+			p.logger.Info("[Routing] weekly-reset order for rule %s: %s (static: %s)", decision.MatchedRuleName, order, staticReason)
+		} else {
+			p.logger.Info("[Routing] weekly-reset order for rule %s: %s", decision.MatchedRuleName, order)
+		}
+	}
+}
+
 // PreLLMHook implements schemas.LLMPlugin (no-op).
 func (p *RoutingPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
 	return req, nil, nil
@@ -627,6 +738,10 @@ func (p *RoutingPlugin) Cleanup() error {
 		if p.generationsCancel != nil {
 			p.generationsCancel()
 			p.generationsWg.Wait()
+		}
+		if p.weeklyCancel != nil {
+			p.weeklyCancel()
+			p.weeklyWG.Wait()
 		}
 		if p.semanticClassifier != nil {
 			if err := p.semanticClassifier.Close(); err != nil {
