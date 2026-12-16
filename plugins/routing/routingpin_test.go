@@ -2,11 +2,17 @@ package routing
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/providers/openai"
 	"github.com/maximhq/bifrost/core/schemas"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/plugins/routing/rules"
@@ -535,6 +541,388 @@ func TestApplyRoutingRules_SkippedFallbackIsLogged(t *testing.T) {
 			for i, entry := range tc.wantSkipped {
 				assert.Contains(t, routingWarnings[i], "Skip Log Rule", "warning must name the rule")
 				assert.Contains(t, routingWarnings[i], entry, "warning must name the skipped entry as configured")
+			}
+		})
+	}
+}
+
+// --- weekly-reset order (todo 11) ---
+
+// newStaticWeeklyTracker returns a tracker that serves a fixed snapshot and polls nothing.
+func newStaticWeeklyTracker(quotas map[schemas.ModelProvider]providerWeeklyQuota, tie time.Duration) *weeklyQuotaTracker {
+	t := &weeklyQuotaTracker{}
+	t.snap.Store(&weeklyQuotaSnapshot{quotas: quotas, tie: tie})
+	return t
+}
+
+// weeklyQuotasXDSoonest: chatgpt-xdpnet resets first, then teamclaude-canary, then chatgpt-pessoal.
+func weeklyQuotasXDSoonest() map[schemas.ModelProvider]providerWeeklyQuota {
+	return map[schemas.ModelProvider]providerWeeklyQuota{
+		wkTC: headroomIn(60 * time.Hour),
+		wkXD: headroomIn(10 * time.Hour),
+		wkPE: headroomIn(100 * time.Hour),
+	}
+}
+
+type weeklyRuleSpec struct {
+	id, name, cel string
+	priority      int
+	target        weeklyRoute
+	targetKeyID   string
+	fallbacks     []schemas.Fallback
+}
+
+// mediumWeeklyRule is the production "medium" chain shape (see mediumChain).
+func mediumWeeklyRule() weeklyRuleSpec {
+	return weeklyRuleSpec{
+		id: "medium", name: "medium", cel: "model == 'medium'", priority: 10,
+		target: wr(wkTC, wkSonnet),
+		fallbacks: []schemas.Fallback{
+			{Provider: wkXD, Model: wkTerra}, {Provider: wkPE, Model: wkTerra}, {Provider: wkQwen, Model: wkLocal},
+			{Provider: wkTC, Model: wkHaiku}, {Provider: wkXD, Model: wkLuna}, {Provider: wkPE, Model: wkLuna},
+		},
+	}
+}
+
+func weeklyPlugin(tb testing.TB, quotas map[schemas.ModelProvider]providerWeeklyQuota, specs ...weeklyRuleSpec) (*RoutingPlugin, *MockGovernance) {
+	tb.Helper()
+	store, err := rules.NewLocalStore(context.Background(), rules.NewMockLogger(), nil)
+	require.NoError(tb, err)
+	for _, s := range specs {
+		target := configstoreTables.TableRoutingTarget{Provider: bifrost.Ptr(string(s.target.Provider)), Model: bifrost.Ptr(s.target.Model), Weight: 1.0}
+		if s.targetKeyID != "" {
+			target.KeyID = bifrost.Ptr(s.targetKeyID)
+		}
+		parsed := make([]configstoreTables.RoutingFallback, 0, len(s.fallbacks))
+		for _, fb := range s.fallbacks {
+			parsed = append(parsed, configstoreTables.RoutingFallback{Fallback: fb})
+		}
+		require.NoError(tb, store.UpsertRule(context.Background(), &configstoreTables.TableRoutingRule{
+			ID: s.id, Name: s.name, CelExpression: s.cel,
+			Targets:         []configstoreTables.TableRoutingTarget{target},
+			ParsedFallbacks: parsed,
+			Enabled:         bifrost.Ptr(true), Scope: "global", Priority: s.priority,
+		}))
+	}
+	tb.Setenv(weeklyQuotaConfigEnv, "")
+	governance := NewMockGovernance()
+	plugin, err := InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, store, governance)
+	require.NoError(tb, err)
+	tb.Cleanup(func() { _ = plugin.Cleanup() })
+	if quotas != nil {
+		plugin.weekly = newStaticWeeklyTracker(quotas, time.Hour)
+	}
+	return plugin, governance
+}
+
+func weeklyChatRequest(provider schemas.ModelProvider, model string) *schemas.BifrostRequest {
+	return &schemas.BifrostRequest{
+		RequestType: schemas.ChatCompletionRequest,
+		ChatRequest: &schemas.BifrostChatRequest{Provider: provider, Model: model},
+	}
+}
+
+// weeklyChainOf renders the request's [primary] + fallbacks as provider/model strings.
+func weeklyChainOf(req *schemas.BifrostRequest) []string {
+	provider, model, fallbacks := req.GetRequestFields()
+	out := []string{string(provider) + "/" + model}
+	for _, fb := range fallbacks {
+		out = append(out, string(fb.Provider)+"/"+fb.Model)
+	}
+	return out
+}
+
+func weeklyLogs(ctx *schemas.BifrostContext) []string {
+	var out []string
+	for _, entry := range ctx.GetRoutingEngineLogs() {
+		if strings.Contains(entry.Message, "weekly-reset order") {
+			out = append(out, entry.Message)
+		}
+	}
+	return out
+}
+
+func routesOf(rs ...weeklyRoute) []string {
+	out := make([]string, 0, len(rs))
+	for _, r := range rs {
+		out = append(out, string(r.Provider)+"/"+r.Model)
+	}
+	return out
+}
+
+var mediumStatic = routesOf(mediumChain()...)
+
+func TestWeeklyOrder_MediumReordered(t *testing.T) {
+	plugin, governance := weeklyPlugin(t, weeklyQuotasXDSoonest(), mediumWeeklyRule())
+	req := weeklyChatRequest("", "medium")
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
+	require.NoError(t, plugin.PreRequestHook(ctx, req))
+
+	assert.Equal(t, routesOf(
+		wr(wkXD, wkTerra), wr(wkTC, wkSonnet), wr(wkPE, wkTerra), wr(wkQwen, wkLocal),
+		wr(wkTC, wkHaiku), wr(wkXD, wkLuna), wr(wkPE, wkLuna),
+	), weeklyChainOf(req))
+	_, _, fallbacks := req.GetRequestFields()
+	for _, fb := range fallbacks {
+		assert.False(t, fb.Inferred, "rule fallbacks stay non-inferred after a reorder")
+		assert.Empty(t, fb.KeyID)
+	}
+	assert.Equal(t, []string{"Rule 'medium': weekly-reset order chatgpt-xdpnet > teamclaude-canary > chatgpt-pessoal (changed)"}, weeklyLogs(ctx))
+	assert.Equal(t, []string{wkTerra}, governance.LoadBalancedModels, "load balancing sees the reordered primary")
+	sig, ok := plugin.weeklyOrderSig.Load("medium")
+	require.True(t, ok)
+	assert.Equal(t, "chatgpt-xdpnet > teamclaude-canary > chatgpt-pessoal|", sig)
+}
+
+func TestWeeklyOrder_UnknownMemberKeepsRuleOrder(t *testing.T) {
+	quotas := weeklyQuotasXDSoonest()
+	quotas[wkTC] = wkUnknown
+	plugin, _ := weeklyPlugin(t, quotas, mediumWeeklyRule())
+	req := weeklyChatRequest("", "medium")
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
+	require.NoError(t, plugin.PreRequestHook(ctx, req))
+
+	assert.Equal(t, mediumStatic, weeklyChainOf(req))
+	assert.Equal(t, []string{"Rule 'medium': weekly-reset order teamclaude-canary > chatgpt-xdpnet > chatgpt-pessoal (static: unknown teamclaude-canary)"}, weeklyLogs(ctx))
+}
+
+func TestWeeklyOrder_OffKeepsRuleOrder(t *testing.T) {
+	plugin, _ := weeklyPlugin(t, nil, mediumWeeklyRule())
+	require.Nil(t, plugin.weekly)
+	req := weeklyChatRequest("", "medium")
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
+	require.NoError(t, plugin.PreRequestHook(ctx, req))
+
+	assert.Equal(t, mediumStatic, weeklyChainOf(req))
+	assert.Empty(t, weeklyLogs(ctx))
+}
+
+func TestWeeklyOrder_TargetKeyIDUnchanged(t *testing.T) {
+	spec := mediumWeeklyRule()
+	spec.targetKeyID = "pinned-key"
+	plugin, _ := weeklyPlugin(t, weeklyQuotasXDSoonest(), spec)
+	req := weeklyChatRequest("", "medium")
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
+	require.NoError(t, plugin.PreRequestHook(ctx, req))
+
+	assert.Equal(t, mediumStatic, weeklyChainOf(req))
+	assert.Empty(t, weeklyLogs(ctx))
+}
+
+func TestWeeklyOrder_FallbackKeyIDUnchanged(t *testing.T) {
+	spec := mediumWeeklyRule()
+	spec.fallbacks[3].KeyID = "pinned-key"
+	plugin, _ := weeklyPlugin(t, weeklyQuotasXDSoonest(), spec)
+	req := weeklyChatRequest("", "medium")
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
+	require.NoError(t, plugin.PreRequestHook(ctx, req))
+
+	assert.Equal(t, mediumStatic, weeklyChainOf(req))
+	_, _, fallbacks := req.GetRequestFields()
+	assert.Equal(t, "pinned-key", fallbacks[3].KeyID)
+	assert.Empty(t, weeklyLogs(ctx))
+}
+
+// TestWeeklyOrder_InferredFallbackUnchanged: core reads Fallback.Inferred off the first
+// fallback, so a chain holding an inferred entry is not reordered.
+func TestWeeklyOrder_InferredFallbackUnchanged(t *testing.T) {
+	plugin, _ := weeklyPlugin(t, weeklyQuotasXDSoonest(), mediumWeeklyRule())
+	req := weeklyChatRequest(wkTC, wkSonnet)
+	req.ChatRequest.Fallbacks = []schemas.Fallback{{Provider: wkXD, Model: wkTerra, Inferred: true}}
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
+	plugin.applyWeeklyOrder(ctx, req, &rules.Decision{MatchedRuleName: "medium"})
+
+	assert.Equal(t, []string{"teamclaude-canary/" + wkSonnet, "chatgpt-xdpnet/" + wkTerra}, weeklyChainOf(req))
+	assert.True(t, req.ChatRequest.Fallbacks[0].Inferred)
+	assert.Empty(t, weeklyLogs(ctx))
+}
+
+// TestWeeklyOrder_CallerNamedProviderUnchanged: a request that names its provider keeps the
+// rule order; an unprefixed one is reordered.
+func TestWeeklyOrder_CallerNamedProviderUnchanged(t *testing.T) {
+	plugin, _ := weeklyPlugin(t, weeklyQuotasXDSoonest(), mediumWeeklyRule())
+
+	named := weeklyChatRequest(wkTC, "medium")
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
+	require.NoError(t, plugin.PreRequestHook(ctx, named))
+	assert.Equal(t, mediumStatic, weeklyChainOf(named))
+	assert.Empty(t, weeklyLogs(ctx))
+
+	unnamed := weeklyChatRequest("", "medium")
+	ctx = schemas.NewBifrostContext(context.Background(), time.Now())
+	require.NoError(t, plugin.PreRequestHook(ctx, unnamed))
+	assert.Equal(t, "chatgpt-xdpnet/"+wkTerra, weeklyChainOf(unnamed)[0])
+}
+
+// TestWeeklyOrder_TransportProviderSignal builds the request the way the OpenAI-compatible
+// transport does (OpenAIChatRequest.ToBifrostChatRequest -> ParseModelString(model, "")): an
+// unprefixed model such as OpenCode's "medium" arrives with an empty provider and is reordered;
+// a "provider/model" string arrives with that provider and keeps the rule order.
+func TestWeeklyOrder_TransportProviderSignal(t *testing.T) {
+	plugin, _ := weeklyPlugin(t, weeklyQuotasXDSoonest(), mediumWeeklyRule())
+	cases := []struct {
+		model     string
+		wantFirst string
+		reordered bool
+	}{
+		{model: "medium", wantFirst: "chatgpt-xdpnet/" + wkTerra, reordered: true},
+		{model: "anthropic/medium", wantFirst: "teamclaude-canary/" + wkSonnet},
+	}
+	for _, tc := range cases {
+		t.Run(tc.model, func(t *testing.T) {
+			ctx := schemas.NewBifrostContext(context.Background(), time.Now())
+			req := &schemas.BifrostRequest{
+				RequestType: schemas.ChatCompletionRequest,
+				ChatRequest: (&openai.OpenAIChatRequest{Model: tc.model}).ToBifrostChatRequest(ctx),
+			}
+			require.NoError(t, plugin.PreRequestHook(ctx, req))
+			assert.Equal(t, tc.wantFirst, weeklyChainOf(req)[0])
+			assert.Equal(t, tc.reordered, len(weeklyLogs(ctx)) == 1)
+		})
+	}
+}
+
+func TestWeeklyOrder_LargePayloadKeepsStaticPrimary(t *testing.T) {
+	plugin, governance := weeklyPlugin(t, weeklyQuotasXDSoonest(), mediumWeeklyRule())
+	vk := &configstoreTables.TableVirtualKey{ID: "vk-1", Name: "vk", Value: *schemas.NewSecretVar("sk-bf-test"), IsActive: bifrost.Ptr(true)}
+	governance.VirtualKeys["sk-bf-test"] = vk
+
+	metadata := &schemas.LargePayloadMetadata{Model: "medium"}
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
+	ctx.SetValue(schemas.BifrostContextKeyVirtualKey, "sk-bf-test")
+	ctx.SetValue(schemas.BifrostContextKeyLargePayloadMetadata, metadata)
+	req := &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{}}
+	require.NoError(t, plugin.PreRequestHook(ctx, req))
+
+	assert.Equal(t, "teamclaude-canary/"+wkSonnet, metadata.Model, "large payloads keep the static rule primary")
+	assert.Empty(t, weeklyLogs(ctx))
+}
+
+func TestWeeklyOrder_CloudTwinReordered(t *testing.T) {
+	twin := weeklyRuleSpec{
+		id: "medium-cloud", name: "medium-cloud", priority: 0,
+		cel:    "model == 'medium' && 'x-ait-mode' in headers && headers['x-ait-mode'] == 'cloud'",
+		target: wr(wkTC, wkSonnet),
+		fallbacks: []schemas.Fallback{
+			{Provider: wkXD, Model: wkTerra}, {Provider: wkPE, Model: wkTerra},
+			{Provider: wkTC, Model: wkHaiku}, {Provider: wkXD, Model: wkLuna}, {Provider: wkPE, Model: wkLuna},
+		},
+	}
+	plugin, _ := weeklyPlugin(t, weeklyQuotasXDSoonest(), mediumWeeklyRule(), twin)
+	req := weeklyChatRequest("", "medium")
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
+	ctx.SetValue(schemas.BifrostContextKeyRequestHeaders, map[string]string{"x-ait-mode": "cloud"})
+	require.NoError(t, plugin.PreRequestHook(ctx, req))
+
+	assert.Equal(t, routesOf(
+		wr(wkXD, wkTerra), wr(wkTC, wkSonnet), wr(wkPE, wkTerra),
+		wr(wkTC, wkHaiku), wr(wkXD, wkLuna), wr(wkPE, wkLuna),
+	), weeklyChainOf(req))
+	assert.Equal(t, []string{"Rule 'medium-cloud': weekly-reset order chatgpt-xdpnet > teamclaude-canary > chatgpt-pessoal (changed)"}, weeklyLogs(ctx))
+}
+
+func TestWeeklyOrder_QwenOnlyChainUnchanged(t *testing.T) {
+	spec := weeklyRuleSpec{
+		id: "local", name: "local", cel: "model == 'local'",
+		target:    wr(wkQwen, wkLocal),
+		fallbacks: []schemas.Fallback{{Provider: wkQwen, Model: "ai-server1-local-small"}},
+	}
+	plugin, _ := weeklyPlugin(t, weeklyQuotasXDSoonest(), spec)
+	req := weeklyChatRequest("", "local")
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
+	require.NoError(t, plugin.PreRequestHook(ctx, req))
+
+	assert.Equal(t, []string{"qwen-kv-router/" + wkLocal, "qwen-kv-router/ai-server1-local-small"}, weeklyChainOf(req))
+	assert.Empty(t, weeklyLogs(ctx))
+}
+
+func weeklyInitPlugin(t *testing.T) (*RoutingPlugin, error) {
+	t.Helper()
+	store, err := rules.NewLocalStore(context.Background(), rules.NewMockLogger(), nil)
+	require.NoError(t, err)
+	return InitFromStore(context.Background(), nil, rules.NewMockLogger(), nil, store, NewMockGovernance())
+}
+
+func TestWeeklyOrder_InitEnvUnsetIsOff(t *testing.T) {
+	t.Setenv(weeklyQuotaConfigEnv, "")
+	plugin, err := weeklyInitPlugin(t)
+	require.NoError(t, err)
+	defer plugin.Cleanup()
+	assert.Nil(t, plugin.weekly)
+	assert.Nil(t, plugin.weeklyCancel)
+}
+
+func TestWeeklyOrder_InitMalformedConfigIsOff(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "weekly-quota.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"enabled": true, "providers": `), 0o600))
+	t.Setenv(weeklyQuotaConfigEnv, path)
+	plugin, err := weeklyInitPlugin(t)
+	require.NoError(t, err, "a bad weekly quota config must not fail Init")
+	defer plugin.Cleanup()
+	assert.Nil(t, plugin.weekly)
+}
+
+func TestWeeklyOrder_CleanupStopsPoller(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"weekly":{"state":"ok","eligible":1,"soonestResetMs":%d}}`, time.Now().Add(20*time.Hour).UnixMilli())
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	usage := filepath.Join(dir, "usage.json")
+	require.NoError(t, os.WriteFile(usage, []byte(`{}`), 0o600))
+	cfg := fmt.Sprintf(`{"enabled":true,"refresh_seconds":30,"http_timeout_seconds":2,"max_snapshot_age_seconds":300,"min_headroom":0.05,"tie_seconds":3600,
+"providers":{"teamclaude-canary":{"type":"teamclaude_capacity","url":%q},"chatgpt-xdpnet":{"type":"codex_usage_file","path":%q}}}`, srv.URL+"/teamclaude/capacity", usage)
+	path := filepath.Join(dir, "weekly-quota.json")
+	require.NoError(t, os.WriteFile(path, []byte(cfg), 0o600))
+	t.Setenv(weeklyQuotaConfigEnv, path)
+
+	plugin, err := weeklyInitPlugin(t)
+	require.NoError(t, err)
+	require.NotNil(t, plugin.weekly)
+	require.NotNil(t, plugin.weeklyCancel)
+
+	done := make(chan struct{})
+	go func() {
+		_ = plugin.Cleanup()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Cleanup did not stop the weekly quota poller")
+	}
+}
+
+func TestWeeklyOrderOffAllocatesNothing(t *testing.T) {
+	plugin, _ := weeklyPlugin(t, nil, mediumWeeklyRule())
+	require.Nil(t, plugin.weekly)
+	ctx := schemas.NewBifrostContext(context.Background(), time.Now())
+	req := weeklyChatRequest("", "medium")
+	decision := &rules.Decision{MatchedRuleName: "medium"}
+	allocs := testing.AllocsPerRun(100, func() {
+		plugin.maybeApplyWeeklyOrder(ctx, req, decision, "")
+	})
+	assert.Zero(t, allocs)
+}
+
+// BenchmarkPreRequestHookWeekly measures the main PreRequestHook path for the "medium" rule with
+// weekly ordering off (the pre-change path plus one nil check) and on (static snapshot).
+func BenchmarkPreRequestHookWeekly(b *testing.B) {
+	for _, mode := range []string{"off", "on"} {
+		b.Run(mode, func(b *testing.B) {
+			var quotas map[schemas.ModelProvider]providerWeeklyQuota
+			if mode == "on" {
+				quotas = weeklyQuotasXDSoonest()
+			}
+			plugin, _ := weeklyPlugin(b, quotas, mediumWeeklyRule())
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				ctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+				req := weeklyChatRequest("", "medium")
+				if err := plugin.PreRequestHook(ctx, req); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}
