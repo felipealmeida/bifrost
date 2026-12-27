@@ -694,7 +694,7 @@ func setAnthropicNativeEffort(ctx *schemas.BifrostContext, effort string, thinki
 // carrying output_config.effort, which is every OpenAI-shaped inbound dialect --
 // those keep the existing behaviour where an effort implies reasoning is on.
 func anthropicNativeEffortFrom(ctx *schemas.BifrostContext) (anthropicNativeEffort, bool) {
-	if ctx == nil {
+	if ctx == nil || reasoningPolicyOverride(ctx) {
 		return anthropicNativeEffort{}, false
 	}
 	native, ok := ctx.Value(anthropicNativeEffortKey).(anthropicNativeEffort)
@@ -887,6 +887,79 @@ func anthropicNativeRequestSurfaceFrom(ctx *schemas.BifrostContext) (anthropicNa
 	return surface, ok
 }
 
+// ShedNativeWitnesses hides this provider's recorded caller-request witnesses (the native request
+// surface and the native effort) on ctx, so a plugin-owned internal sub-request built on a context
+// derived from the caller's does not inherit the caller's thinking or effort. Values set on the
+// parent are left untouched. Called by core's ClearContextForInternalRequest (expertise fork:
+// the native effort key is provider-private, so core cannot clear it by name).
+func ShedNativeWitnesses(ctx *schemas.BifrostContext) {
+	if ctx == nil {
+		return
+	}
+	// A nil value on the child shadows the parent's; the readers' type assertions treat nil as
+	// no witness.
+	ctx.SetValue(anthropicNativeRequestSurfaceKey, nil)
+	ctx.SetValue(anthropicNativeEffortKey, nil)
+}
+
+// reasoningPolicyOverride reports that a policy (the routing plugin's effort policy, expertise
+// fork) wrote this attempt's reasoning. The routing plugin sets the key on every attempt it sees,
+// true or false, so a value never carries over from one fallback attempt to the next. While it is
+// true the caller's recorded native thinking and effort are not restored: the recorded witness
+// cannot tell a policy's "omit" (nil reasoning) from a lost parameter, and a recorded effort
+// would otherwise win over the policy's on thinking-omitted requests.
+func reasoningPolicyOverride(ctx *schemas.BifrostContext) bool {
+	override, _ := ctx.Value(schemas.BifrostContextKeyReasoningPolicyOverride).(bool)
+	return override
+}
+
+// policyReasoningForModel and policyResponsesReasoningForModel apply the effort policy's thinking
+// type rule (expertise fork) with the capability of the model that serves THIS attempt: caps is
+// resolved from the canonical model (alias resolution, catalog overrides), the same lookup
+// BetweenToolsThinking uses. When a policy rewrote the attempt (reasoningPolicyOverride) and the
+// model does not accept "between_tools", the type is dropped so the model takes its own path for
+// the policy effort (adaptive on Opus, a derived budget on Haiku) instead of the between_tools
+// fallback (disabled thinking or none). Without the override, upstream behaviour is unchanged. The
+// caller's object is never modified: a copy is returned when the type is dropped.
+func policyReasoningForModel(ctx *schemas.BifrostContext, caps schemas.ModelCaps, r *schemas.ChatReasoning) *schemas.ChatReasoning {
+	if r == nil || r.Type == nil || *r.Type != "between_tools" || !reasoningPolicyOverride(ctx) ||
+		caps.SupportsBetweenToolsThinking(DefaultSupportsBetweenToolsThinking(caps.Model())) {
+		return r
+	}
+	out := *r
+	out.Type = nil
+	return &out
+}
+
+func policyResponsesReasoningForModel(ctx *schemas.BifrostContext, caps schemas.ModelCaps, r *schemas.ResponsesParametersReasoning) *schemas.ResponsesParametersReasoning {
+	if r == nil || r.Type == nil || *r.Type != "between_tools" || !reasoningPolicyOverride(ctx) ||
+		caps.SupportsBetweenToolsThinking(DefaultSupportsBetweenToolsThinking(caps.Model())) {
+		return r
+	}
+	out := *r
+	out.Type = nil
+	return &out
+}
+
+// fitPolicyThinkingBudget fits a budget the effort policy imposed (expertise fork) below the
+// effective max_tokens of this attempt, never raising max_tokens. It returns ok=false when even
+// the provider minimum (MinimumReasoningMaxTokens) cannot fit below max_tokens: the attempt is
+// then sent without thinking. Budgets that did not come from a policy are returned unchanged.
+func fitPolicyThinkingBudget(ctx *schemas.BifrostContext, budget, maxTokens int) (int, bool) {
+	if !reasoningPolicyOverride(ctx) || budget < maxTokens {
+		return budget, true
+	}
+	if maxTokens-1 < MinimumReasoningMaxTokens {
+		if ctx != nil {
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, schemas.LogLevelInfo, fmt.Sprintf(
+				"effort-policy: thinking dropped for this attempt: budget %d cannot fit below max_tokens %d (minimum %d)",
+				budget, maxTokens, MinimumReasoningMaxTokens))
+		}
+		return 0, false
+	}
+	return maxTokens - 1, true
+}
+
 // compatDroppedParams reports which parameters the built-in compat plugin
 // removed because the model catalog did not allowlist them.
 //
@@ -936,6 +1009,11 @@ func restoreNativeAnthropicRequestSurface(ctx *schemas.BifrostContext, req *Anth
 	surface, ok := anthropicNativeRequestSurfaceFrom(ctx)
 	if !ok {
 		// Not a native Anthropic Messages ingress: keep upstream's behaviour.
+		return
+	}
+	if reasoningPolicyOverride(ctx) {
+		// An effort policy wrote this attempt's reasoning (expertise fork): that is the
+		// decision, so the caller's recorded thinking is not restored over it.
 		return
 	}
 	caps := schemas.ResolveModelCaps(provider, capModel)
@@ -4931,6 +5009,13 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 			}
 		}
 		if bifrostReq.Params.Reasoning != nil {
+			if adjusted := policyResponsesReasoningForModel(ctx, caps, bifrostReq.Params.Reasoning); adjusted != bifrostReq.Params.Reasoning {
+				params := *bifrostReq.Params
+				params.Reasoning = adjusted
+				shallow := *bifrostReq
+				shallow.Params = &params
+				bifrostReq = &shallow
+			}
 			if bifrostReq.Params.Reasoning.Type != nil && *bifrostReq.Params.Reasoning.Type == "between_tools" &&
 				schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
 				// A thinking type, independent of effort: the caller's effort is forwarded as-is.
@@ -4964,9 +5049,13 @@ func ToAnthropicResponsesRequest(ctx *schemas.BifrostContext, bifrostReq *schema
 							budgetTokens = fitted
 						}
 					}
-					anthropicReq.Thinking = &AnthropicThinking{
-						Type:         "enabled",
-						BudgetTokens: schemas.Ptr(budgetTokens),
+					if fitted, ok := fitPolicyThinkingBudget(ctx, budgetTokens, anthropicReq.MaxTokens); !ok {
+						anthropicReq.Thinking = nil
+					} else {
+						anthropicReq.Thinking = &AnthropicThinking{
+							Type:         "enabled",
+							BudgetTokens: schemas.Ptr(fitted),
+						}
 					}
 				}
 			} else if native, ok := anthropicNativeEffortFrom(ctx); ok && native.ThinkingOmitted {

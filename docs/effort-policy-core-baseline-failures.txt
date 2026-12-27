@@ -1,0 +1,56 @@
+# Known failing core tests on the baseline, for feat/effort-policy (expertise fork).
+#
+# Produced on a clean `git worktree` of origin/expertise-main 3c0612629 (2026-12-12) with
+#   cd core && go test ./... -count=1 -json > base.json
+# Format: "<package> <top-level test><TAB><cause class>: <signature>". 41 entries.
+# Cause classes:
+#   MCP-FIXTURE    (39) the MCP STDIO/Node test servers under examples/mcps are not built
+#                       (make setup-mcp-tests, needs Node); not related to request conversion.
+#   CANCEL-BILLING (1)  stream cancel between turns bills 0 tokens instead of 10; an in-process
+#                       fake, it does NOT need the MCP fixtures. FLAKY: -count=10 failed 5/10 on the
+#                       baseline worktree and 5/10 on the branch tip, so it may also PASS in a run
+#                       (the compare script then lists it under "now pass"; that is fine).
+#   TIMEOUT        (1)  timing-sensitive under host load.
+# A failure NOT listed here is new and blocks the merge. Compare with
+#   docs/effort-policy-core-baseline-compare.sh
+github.com/maximhq/bifrost/core TestListAllModelsIncludesEveryPageOfASlowLargeProvider	TIMEOUT: ListAllModels context deadline exceeded (timing-sensitive, host load)
+github.com/maximhq/bifrost/core/internal/mcptests TestAgent_Adapter_ResponsesFormat_ErrorHandling	MCP-FIXTURE: STDIO server tools missing (go-test-server / parallel-test-server not built), fewer tool results than expected
+github.com/maximhq/bifrost/core/internal/mcptests TestAgent_Adapter_ResponsesFormat_STDIO	MCP-FIXTURE: STDIO server tools missing (go-test-server / parallel-test-server not built), fewer tool results than expected
+github.com/maximhq/bifrost/core/internal/mcptests TestAgent_MixedPermissions_AllAutoExecute	MCP-FIXTURE: STDIO server tools missing (go-test-server / parallel-test-server not built), fewer tool results than expected
+github.com/maximhq/bifrost/core/internal/mcptests TestAgent_MixedPermissions_MultipleSTDIOSamePermissions	MCP-FIXTURE: STDIO server tools missing (go-test-server / parallel-test-server not built), fewer tool results than expected
+github.com/maximhq/bifrost/core/internal/mcptests TestAgent_MixedPermissions_PartialExecution	MCP-FIXTURE: STDIO server tools missing (go-test-server / parallel-test-server not built), fewer tool results than expected
+github.com/maximhq/bifrost/core/internal/mcptests TestAgent_MixedPermissions_SpecificToolNames	MCP-FIXTURE: STDIO server tools missing (go-test-server / parallel-test-server not built), fewer tool results than expected
+github.com/maximhq/bifrost/core/internal/mcptests TestAgent_MixedPermissions_WildcardAutoExecute	MCP-FIXTURE: STDIO server tools missing (go-test-server / parallel-test-server not built), fewer tool results than expected
+github.com/maximhq/bifrost/core/internal/mcptests TestAgent_MultiConnection_AllTypes	MCP-FIXTURE: STDIO server tools missing (go-test-server / parallel-test-server not built), fewer tool results than expected
+github.com/maximhq/bifrost/core/internal/mcptests TestAgent_MultiConnection_ErrorInSTDIO	MCP-FIXTURE: STDIO server tools missing (go-test-server / parallel-test-server not built), fewer tool results than expected
+github.com/maximhq/bifrost/core/internal/mcptests TestAgent_MultiConnection_LargeParallelBatch	MCP-FIXTURE: STDIO server tools missing (go-test-server / parallel-test-server not built), fewer tool results than expected
+github.com/maximhq/bifrost/core/internal/mcptests TestAgent_MultiConnection_SequentialAfterParallel	MCP-FIXTURE: STDIO server tools missing (go-test-server / parallel-test-server not built), fewer tool results than expected
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_ApprovedCallIgnoresAutoExecuteList	MCP-FIXTURE: examples/mcps/*/dist/index.js not built (needs Node, make setup-mcp-tests)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_CombinedFiltering	MCP-FIXTURE: examples/mcps/*/dist/index.js not built (needs Node, make setup-mcp-tests)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_ComplexCodePatterns	MCP-FIXTURE: examples/mcps/*/dist/index.js not built (needs Node, make setup-mcp-tests)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_EdgeCaseServer_BinaryAndEncoding	MCP-FIXTURE: STDIO test server not connected (fixture not built)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_EdgeCaseServer_EmptyAndNull	MCP-FIXTURE: STDIO test server not connected (fixture not built)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_EdgeCaseServer_ExtremeSizes	MCP-FIXTURE: STDIO test server not connected (fixture not built)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_EdgeCaseServer_NestedAndSpecialChars	MCP-FIXTURE: STDIO test server not connected (fixture not built)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_EdgeCaseServer_Unicode	MCP-FIXTURE: STDIO test server not connected (fixture not built)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_ErrorTestServer_IntermittentAndHandling	MCP-FIXTURE: STDIO test server not connected (fixture not built)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_ErrorTestServer_LargePayload	MCP-FIXTURE: STDIO test server not connected (fixture not built)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_ErrorTestServer_MalformedAndPartial	MCP-FIXTURE: STDIO test server not connected (fixture not built)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_ErrorTestServer_NetworkErrors	MCP-FIXTURE: STDIO test server not connected (fixture not built)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_MultiServer_AllServers	MCP-FIXTURE: STDIO test server not connected (fixture not built)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_MultiServer_FilteringAcrossServers	MCP-FIXTURE: STDIO test server not connected (fixture not built)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_MultipleServers	MCP-FIXTURE: examples/mcps/*/dist/index.js not built (needs Node, make setup-mcp-tests)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_ParallelTestServer_Concurrent	MCP-FIXTURE: STDIO test server not connected (fixture not built)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_ParallelTestServer_Sequential	MCP-FIXTURE: STDIO test server not connected (fixture not built)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_PreHookRenameIsAuthorized	MCP-FIXTURE: examples/mcps/*/dist/index.js not built (needs Node, make setup-mcp-tests)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_ServerFiltering	MCP-FIXTURE: examples/mcps/*/dist/index.js not built (needs Node, make setup-mcp-tests)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_SingleServerBasicExecution	MCP-FIXTURE: examples/mcps/*/dist/index.js not built (needs Node, make setup-mcp-tests)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_ToolCallSingleServer	MCP-FIXTURE: examples/mcps/*/dist/index.js not built (needs Node, make setup-mcp-tests)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_ToolFiltering	MCP-FIXTURE: examples/mcps/*/dist/index.js not built (needs Node, make setup-mcp-tests)
+github.com/maximhq/bifrost/core/internal/mcptests TestCodeMode_STDIO_UnattendedCallEnforcesAutoExecuteList	MCP-FIXTURE: examples/mcps/*/dist/index.js not built (needs Node, make setup-mcp-tests)
+github.com/maximhq/bifrost/core/internal/mcptests TestHealthCheckSTDIOServerDropAndRecoverIn20Seconds	MCP-FIXTURE: STDIO health check stays unstable (fixture not built)
+github.com/maximhq/bifrost/core/internal/mcptests TestInjectedWebSearch_ChatStreamCancelBetweenTurnsBillsCompletedTurn	CANCEL-BILLING: billed tokens actual 0, expected 10 (stream cancel between turns; in-process fake, no MCP fixture; flaky 5/10 on baseline and tip)
+github.com/maximhq/bifrost/core/internal/mcptests TestRefreshClientTools_WorksOverSTDIO	MCP-FIXTURE: STDIO server tools missing (go-test-server / parallel-test-server not built), fewer tool results than expected
+github.com/maximhq/bifrost/core/internal/mcptests TestToolsToExecute_EmptyArray	MCP-FIXTURE: STDIO server tools missing (go-test-server / parallel-test-server not built), fewer tool results than expected
+github.com/maximhq/bifrost/core/internal/mcptests TestToolsToExecute_Nil	MCP-FIXTURE: STDIO server tools missing (go-test-server / parallel-test-server not built), fewer tool results than expected
+github.com/maximhq/bifrost/core/internal/mcptests TestToolsToExecute_Wildcard	MCP-FIXTURE: STDIO server tools missing (go-test-server / parallel-test-server not built), fewer tool results than expected

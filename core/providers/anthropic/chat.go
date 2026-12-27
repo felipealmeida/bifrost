@@ -769,6 +769,7 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 
 		// Convert reasoning
 		if reasoningParams != nil {
+			reasoningParams = policyReasoningForModel(ctx, caps, reasoningParams)
 			if reasoningParams.Type != nil && *reasoningParams.Type == "between_tools" && schemas.IsAnthropicModelFamily(ctx, bifrostReq.Model) {
 				// A thinking type, independent of effort: the caller's effort is forwarded as-is.
 				anthropicReq.Thinking = BetweenToolsThinking(caps, reasoningParams.Effort)
@@ -796,9 +797,13 @@ func ToAnthropicChatRequest(ctx *schemas.BifrostContext, bifrostReq *schemas.Bif
 							budgetTokens = fitted
 						}
 					}
-					anthropicReq.Thinking = &AnthropicThinking{
-						Type:         "enabled",
-						BudgetTokens: schemas.Ptr(budgetTokens),
+					if fitted, ok := fitPolicyThinkingBudget(ctx, budgetTokens, anthropicReq.MaxTokens); !ok {
+						anthropicReq.Thinking = nil
+					} else {
+						anthropicReq.Thinking = &AnthropicThinking{
+							Type:         "enabled",
+							BudgetTokens: schemas.Ptr(fitted),
+						}
 					}
 				}
 			} else if reasoningParams.Effort != nil && *reasoningParams.Effort != "none" {
