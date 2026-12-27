@@ -22,9 +22,13 @@ the rule name. The `-cloud` and `-local` twin rules of a virtual model therefore
 
 ## The file
 
-The path comes from the environment variable `BIFROST_EFFORT_POLICY`. The file is read once, when
-Bifrost starts. To change the policy, edit the file and restart the Bifrost unit. Nothing in the
-file takes effect without a restart, `"enabled": false` included.
+The path comes from the environment variable `BIFROST_EFFORT_POLICY`. The file is read when the
+routing plugin is created: when Bifrost starts, and again when the routing plugin is reloaded
+(`ReloadPlugin` in `transports/bifrost-http/server/server.go`, for example after a routing plugin
+config update through `/api/plugins`; the reload builds a new instance through `routing.Init`, which
+calls `loadEffortPolicyFromEnv`). To change the policy, edit the file and restart the Bifrost unit.
+An edit takes effect at the next start or plugin reload, `"enabled": false` included, and a reload
+with a bad file turns the policy off (pass-through) like a start does.
 
 - Variable not set: the feature is off.
 - File missing, not valid JSON, trailing data after the object, an unknown field, an explicit
@@ -260,7 +264,8 @@ rung's row repeats the lines of the earlier rungs. The receiving side shows the 
    policy to EVERY request whose requested model is in the file, V1 serves included, because the
    key is only the model name. Drop the gate only when V1 is in scope too.
 
-Rollback: set `"enabled": false` and restart the unit (pass-through; the file is read once, so
+Rollback: set `"enabled": false` and restart the unit (pass-through; the file is read only at start
+and on a routing plugin reload, so
 without the restart nothing changes), or remove the variable and restart, or put the previous
 image back. An image without this code ignores the variable and the file.
 

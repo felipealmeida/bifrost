@@ -128,4 +128,5 @@ FORK.md forbids rewriting `expertise-main`, not this unpublished branch. Two acc
 - New image tag from the merge commit in `expertise-main` (FORK.md rule 4), the unit change (env var +
   read-only mount of the policy file), and the policy file in `ai-terminal-config`. Keep
   `gate_header` until V1 traffic is in scope (docs, "Rollout and rollback").
-- Rollback: `"enabled": false` + restart the unit (the file is read once), or the previous image.
+- Rollback: `"enabled": false` + restart the unit (the file is read at start and on a routing plugin
+  reload), or the previous image.
