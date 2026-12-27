@@ -126,6 +126,10 @@ type RoutingPlugin struct {
 	// weeklyOrderSig maps a rule name to its last "order|staticReason", so a change of a rule's
 	// weekly-reset order is logged once instead of on every request.
 	weeklyOrderSig sync.Map
+
+	// effortPolicy is the per-rung reasoning effort policy (expertise fork, effortpolicy.go).
+	// Nil means pass-through.
+	effortPolicy atomic.Pointer[EffortPolicy]
 }
 
 // Init initializes and returns a routing plugin instance.
@@ -188,6 +192,7 @@ func InitFromStore(
 		semanticClassifier: complexity.NewSemanticClassifier(ctx, logger),
 		llmClassifier:      complexity.NewLLMClassifier(logger),
 	}
+	plugin.effortPolicy.Store(loadEffortPolicyFromEnv(logger))
 	if config != nil && config.KVStore != nil {
 		plugin.sessionStore = newComplexitySessionStore(config.KVStore, complexitySessionInactivityTTL)
 		plugin.turnTierStore = &complexityTurnTierStore{store: config.KVStore}
@@ -694,9 +699,10 @@ func (p *RoutingPlugin) applyWeeklyOrder(ctx *schemas.BifrostContext, req *schem
 	}
 }
 
-// PreLLMHook implements schemas.LLMPlugin (no-op).
-func (p *RoutingPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
-	return req, nil, nil
+// PreLLMHook implements schemas.LLMPlugin. Core runs it on the primary and on every fallback,
+// with that rung already on the request; it applies the effort policy (effortpolicy.go).
+func (p *RoutingPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
+	return p.applyEffortPolicy(ctx, req), nil, nil
 }
 
 // PostLLMHook stamps routing-classification telemetry onto the response.

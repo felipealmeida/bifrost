@@ -1117,3 +1117,60 @@ func TestClearContextForInternalRequestKeepsTheAnthropicStreamPromptUsageWitness
 		})
 	}
 }
+
+// TestClearContextForInternalRequestShedsReasoningPolicyOverride: the effort-policy override
+// (expertise fork) belongs to one attempt of the caller's request; a plugin-owned sub-request must
+// not inherit it.
+func TestClearContextForInternalRequestShedsReasoningPolicyOverride(t *testing.T) {
+	caller := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	caller.SetValue(schemas.BifrostContextKeyReasoningPolicyOverride, true)
+	internal := schemas.NewBifrostContext(caller, schemas.NoDeadline)
+	ClearContextForInternalRequest(internal)
+	assert.Nil(t, internal.Value(schemas.BifrostContextKeyReasoningPolicyOverride))
+	assert.Equal(t, true, caller.Value(schemas.BifrostContextKeyReasoningPolicyOverride))
+}
+
+// TestClearContextForInternalRequestShedsNativeEffortWitness is review-3 S2 (expertise fork): the
+// provider-private native effort witness recorded by an Anthropic Messages ingress was inherited by
+// a plugin-owned internal sub-request on a derived context, so the sub-request's own effort lost to
+// the caller's recorded one. After ClearContextForInternalRequest the child's serialized body
+// carries its own effort, and the parent still restores the caller's.
+func TestClearContextForInternalRequestShedsNativeEffortWitness(t *testing.T) {
+	caller := schemas.NewBifrostContext(t.Context(), schemas.NoDeadline)
+	native := &anthropic.AnthropicMessageRequest{
+		Model:     "claude-sonnet-5-5",
+		MaxTokens: 4096,
+		Messages: []anthropic.AnthropicMessage{{
+			Role:    anthropic.AnthropicMessageRoleUser,
+			Content: anthropic.AnthropicContent{ContentStr: schemas.Ptr("hi")},
+		}},
+		OutputConfig: &anthropic.AnthropicOutputConfig{Effort: schemas.Ptr("max")},
+	}
+	require.NotNil(t, native.ToBifrostResponsesRequest(caller), "records the caller's effort-only witness")
+
+	build := func(ctx *schemas.BifrostContext, effort string) string {
+		req := &schemas.BifrostResponsesRequest{
+			Provider: schemas.Anthropic,
+			Model:    "claude-sonnet-5-5",
+			Input: []schemas.ResponsesMessage{{
+				Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+				Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("sub-request")},
+			}},
+			Params: &schemas.ResponsesParameters{
+				MaxOutputTokens: schemas.Ptr(4096),
+				Reasoning:       &schemas.ResponsesParametersReasoning{Effort: schemas.Ptr(effort)},
+			},
+		}
+		body, err := anthropic.BuildAnthropicResponsesRequestBody(ctx, req, anthropic.AnthropicRequestBuildConfig{Provider: schemas.Anthropic})
+		require.Nil(t, err)
+		return string(body)
+	}
+
+	child := schemas.NewBifrostContext(caller, schemas.NoDeadline)
+	require.Contains(t, build(child, "low"), `"effort":"max"`, "precondition: before the shed the child inherits the caller's max")
+
+	child = schemas.NewBifrostContext(caller, schemas.NoDeadline)
+	ClearContextForInternalRequest(child)
+	assert.Contains(t, build(child, "low"), `"effort":"low"`, "the sub-request keeps its own effort")
+	assert.Contains(t, build(caller, "low"), `"effort":"max"`, "the caller's own request is unchanged")
+}

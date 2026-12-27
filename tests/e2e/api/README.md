@@ -205,6 +205,60 @@ HTTP handler directly, with no port bound, so an unknown or malformed request
 target is answered 404 rather than thrown on — a throw there rejects the async
 listener's promise, answers nothing, and takes the fixture down mid-folder.
 
+## Effort policy per rung
+
+Expertise fork feature (`plugins/routing/effortpolicy.go`, `docs/effort-policy.md`). These three
+deterministic cases use one local stub that stands in for three upstreams and an isolated
+gateway. They make no live provider calls and need no key. They assert **what Bifrost sends** on
+every attempt of a fallback chain, through the production plugin order (ingress
+`/v1/chat/completions`, governance, routing rule, effort-policy `PreLLMHook`, converters). A
+passing case is not evidence that any live service accepts these bodies. Run the following
+commands from the repository root.
+
+Start the stub in one terminal:
+
+```bash
+node tests/e2e/api/runners/effort-policy-fixture.mjs
+```
+
+Start a separate gateway in another terminal:
+
+```bash
+effort_fixture_dir=$(mktemp -d)
+cp tests/e2e/api/provider_config/effort-policy.config.json "$effort_fixture_dir/config.json"
+BIFROST_EFFORT_POLICY=$(pwd)/tests/e2e/api/provider_config/effort-policy.harness-policy.json \
+  go run ./transports/bifrost-http -app-dir "$effort_fixture_dir" -host 127.0.0.1 -port 8797
+```
+
+Run the cases in a third terminal:
+
+```bash
+newman run tests/e2e/api/collections/provider-harness.json \
+  --folder "297. Effort policy per rung (effort-policy) [fork]" \
+  --env-var baseUrl=http://127.0.0.1:8797 \
+  --env-var effortPolicyFixture=1
+```
+
+The routing rule sends the virtual model `effort-fixture-standard` to `qwen-kv-router` (stub
+answers 500), then `teamclaude-canary/claude-sonnet-5-5` (500), then
+`chatgpt-xdpnet/bifrost-chatgpt-gpt-6.1-terra` (200). The stub records the serialized body of each
+attempt under the case marker in the user message, and the serving rung returns all of them in its
+answer. The cases check: Qwen `reasoning_effort: low` (the client's `xhigh` is dropped), Sonnet
+`thinking.type: adaptive` plus `output_config.effort: high`, Terra `reasoning_effort: medium` and
+the caller's `top_k: 40` still present after the Anthropic attempt. Unary and streaming are red
+before the effort-policy change (every rung carries `xhigh`) and green after. The third case has
+no gate header and is the invariance control: every rung keeps the client's `xhigh` on both trees.
+
+### Production policy check on a built gateway
+
+`tests/e2e/api/runners/effort-policy-production-check.sh` runs the same stub against a built
+image (`--image <tag>`, docker, `--network host`, port 4330) or binary (`--binary <path>`) with the
+production policy (`plugins/routing/testdata/effort-policy-production.json`, or `--policy <file>`)
+and the production chains of `review`, `unspecified-low` and `explore`. Every upstream answers 500,
+so each request walks its whole chain and every attempt is recorded. It needs bash, curl, jq, node
+and sqlite3, and makes no provider call. Exit 0 = all PASS, 1 = a case failed, 2 = setup problem.
+On a tree without the effort policy every case except the `explore` control fails.
+
 ## Extra-content-only stream deltas
 
 Folder 266 pins that OpenAI-compatible chat streams forward chunks whose delta carries only

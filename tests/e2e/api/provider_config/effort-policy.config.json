@@ -1,0 +1,38 @@
+{
+  "providers": {
+    "qwen-kv-router": {
+      "keys": [{"name": "effort-fixture-qwen", "value": "test-key", "models": ["*"], "weight": 1}],
+      "custom_provider_config": {"base_provider_type": "openai", "is_key_less": false},
+      "network_config": {"base_url": "http://127.0.0.1:8796/qwen", "max_retries": 0, "default_request_timeout_in_seconds": 10, "allow_private_network": true}
+    },
+    "teamclaude-canary": {
+      "keys": [{"name": "effort-fixture-anthropic", "value": "test-key", "models": ["*"], "weight": 1}],
+      "custom_provider_config": {"base_provider_type": "anthropic", "is_key_less": false},
+      "network_config": {"base_url": "http://127.0.0.1:8796/anthropic", "max_retries": 0, "default_request_timeout_in_seconds": 10, "allow_private_network": true}
+    },
+    "chatgpt-xdpnet": {
+      "keys": [{"name": "effort-fixture-chatgpt", "value": "test-key", "models": ["*"], "weight": 1}],
+      "custom_provider_config": {"base_provider_type": "openai", "is_key_less": false},
+      "network_config": {"base_url": "http://127.0.0.1:8796/chatgpt", "max_retries": 0, "default_request_timeout_in_seconds": 10, "allow_private_network": true}
+    }
+  },
+  "governance": {
+    "routing_rules": [
+      {
+        "id": "effort-fixture-standard",
+        "name": "effort-fixture-standard",
+        "description": "Effort policy harness folder only: Q4 > Sonnet > Terra, like opencode-standard.",
+        "enabled": true,
+        "cel_expression": "model == 'effort-fixture-standard'",
+        "targets": [{"provider": "qwen-kv-router", "model": "ai-server1-local", "weight": 1}],
+        "fallbacks": ["teamclaude-canary/claude-sonnet-5-5", "chatgpt-xdpnet/bifrost-chatgpt-gpt-6.1-terra"],
+        "scope": "global",
+        "priority": 1
+      }
+    ]
+  },
+  "client": {
+    "enable_logging": false,
+    "enforce_auth_on_inference": false
+  }
+}
