@@ -23,7 +23,8 @@ For the human who merges this branch. Nothing here is done by the branch itself;
 ## FORK.md rules that apply
 
 1. Every change ends up in `expertise-main`; a change outside it is not part of our Bifrost.
-2. Work starts from `expertise-main` on a short-lived branch (done: base `3c0612629`).
+2. Work starts from `expertise-main` on a short-lived branch (done: base `3c0612629`; on 2026-12-27 the
+   reviewed commits were merged onto `5eb751dd6` on `feat/effort-policy-2026-12-27`, see "Port to 5eb751dd6").
 3. Merge `--no-ff` into `expertise-main` after tests; push to `origin` only when Felipe asks.
 4. Build deploy images only from a commit already in `expertise-main` (never from this branch).
 5. No force push and no rebase of `expertise-main`.
@@ -49,7 +50,9 @@ Optional checks:
 
 - Export check, against the deployed routing chains:
   `EFFORT_POLICY_CHECK_POLICY=<policy.json> EFFORT_POLICY_CHECK_EXPORT=<ai-terminal-config>/bifrost/routing-export.json go test ./plugins/routing/ -run TestEffortPolicyAgainstRoutingExport -v`
-  The policy that will be deployed should report "0 problem(s)".
+  The 2026-12-12 policy was expected to report "0 problem(s)". The production policy of 2026-12-27
+  leaves six rungs on purpose to the client value; check it with
+  `TestEffortPolicyProductionAgainstRoutingExport` instead (docs/effort-policy.md, "Production policy").
 - Harness folder 297 (local stub, no provider): see `tests/e2e/api/README.md`, "Effort policy per
   rung". Expected: 36 passed, 0 failed, and the same on a second run against the same stub process.
   On `origin/expertise-main` the folder is red (6 effort assertions: "expected 'xhigh'").
@@ -82,6 +85,17 @@ To regenerate the baseline itself: `git worktree add --detach /tmp/base origin/e
 `cd /tmp/base/core && go test ./... -count=1 -json > /tmp/base.json`, then
 `jq -r 'select(.Action=="fail" and .Test!=null and (.Test|contains("/")|not)) | .Package+" "+.Test' /tmp/base.json | sort -u`,
 and remove the worktree with `git worktree remove /tmp/base`.
+
+## Port to 5eb751dd6 (2026-12-27)
+
+- The 18 reviewed commits (`57677c9f5`..`fdd0b8bf7`) are unchanged. They were exported from the host
+  worktree `/home/felipe/dev/bifrost-effort-policy` as a git bundle and merged with `--no-ff` onto
+  `5eb751dd6` (the commit of the running image `bifrost:v2.4.0-weeklyreset-5eb751dd`).
+- One conflict, `plugins/routing/main.go` (weekly-reset routing vs. effort policy): both kept. The
+  struct has the weekly fields and `effortPolicy`; `PreLLMHook` is the effort-policy hook (the base
+  one was a no-op). `TestEffortPolicyProductionAcrossRealChain` runs both features in one real core.
+- New: `plugins/routing/testdata/effort-policy-production.json` (the file to deploy) and
+  `plugins/routing/effortpolicy_production_test.go`.
 
 ## History: squash or keep
 

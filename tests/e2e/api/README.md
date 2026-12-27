@@ -249,6 +249,16 @@ the caller's `top_k: 40` still present after the Anthropic attempt. Unary and st
 before the effort-policy change (every rung carries `xhigh`) and green after. The third case has
 no gate header and is the invariance control: every rung keeps the client's `xhigh` on both trees.
 
+### Production policy check on a built gateway
+
+`tests/e2e/api/runners/effort-policy-production-check.sh` runs the same stub against a built
+image (`--image <tag>`, docker, `--network host`, port 4330) or binary (`--binary <path>`) with the
+production policy (`plugins/routing/testdata/effort-policy-production.json`, or `--policy <file>`)
+and the production chains of `review`, `unspecified-low` and `explore`. Every upstream answers 500,
+so each request walks its whole chain and every attempt is recorded. It needs bash, curl, jq, node
+and sqlite3, and makes no provider call. Exit 0 = all PASS, 1 = a case failed, 2 = setup problem.
+On a tree without the effort policy every case except the `explore` control fails.
+
 ## Extra-content-only stream deltas
 
 Folder 266 pins that OpenAI-compatible chat streams forward chunks whose delta carries only

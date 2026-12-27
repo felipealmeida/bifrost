@@ -79,6 +79,12 @@ error as an HTTP 500, and that error counts as a provider failure for post-hooks
 session affinity. No current job needs a floor (every virtual model keeps all three providers),
 so the feature waits until those semantics are specified.
 
+Still deferred on 2026-12-27. In the production chains Qwen is the last rung of every judgment job
+(`deep-high`, `work-high`, `writing-final`, `review`, `deep`, `heavy`, `compaction`, `vision`), so a
+floor that skips it turns "Claude and GPT failed, Qwen answered" into an error for the client. If
+that is wanted, remove the Qwen rung from the routing rule (`ai-terminal-config`
+`bifrost/routing-export.json`); that needs no new core semantics.
+
 ## How the value reaches each provider
 
 The existing converters do this; the policy only sets `reasoning.effort` and
@@ -194,11 +200,56 @@ Large-payload requests (body streamed unparsed) and raw-body requests
 (`bifrost-use-raw-request-body`) send the caller's bytes, so the policy leaves them alone and logs
 `effort-policy: bypassed ...` instead of an applied effort.
 
+## Production policy (2026-12-27)
+
+The file to deploy is `plugins/routing/testdata/effort-policy-production.json`; the tests in
+`plugins/routing/effortpolicy_production_test.go` load that exact file. Copy it verbatim to
+`ai-terminal-config` `bifrost/effort-policy.json`; do not keep a second, edited copy.
+
+Rule: the policy writes only the rungs it changes. A rung whose effort is already pinned
+downstream keeps the client value, so each rung has one owner:
+
+- Qwen (`qwen-kv-router/ai-server1-local`) runs `xhigh` whatever arrives: the launcher passes
+  `--reasoning-effort xhigh`, the kv-router `REASONING_EFFORT_MAP` maps every level to `xhigh`, and
+  `FORCE_THINKING=true` removes every way to turn thinking off. A policy value on a Qwen rung would
+  be rewritten by the router and would only make the Bifrost log disagree with the backend.
+- The LiteLLM fixed-effort groups (`-terra-medium`, `-terra-low`, `-luna-none`) are set by LiteLLM
+  `fixed_effort_by_group`.
+
+| Virtual model | Rung | Client pin today | Policy writes |
+|---|---|---|---|
+| `review` | `teamclaude-canary/claude-opus-5-5` | `high` | `xhigh` |
+| `unspecified-low` | `teamclaude-canary/claude-sonnet-5-5` | `xhigh` | `high` |
+
+Every other rung of these two chains, and every other virtual model, passes through. There is no
+`gate_header`: on 2026-12-27 the only clients of `review` and `unspecified-low` were the V2 OpenCode
+serves (Bifrost `logs.db`, 7 days). Weekly-reset order (`BIFROST_WEEKLY_QUOTA_CONFIG`) reorders
+the chain before the attempts; the policy matches each attempt by (provider, model), so a reorder
+does not change which effort a rung gets.
+
+The export check reports a chain rung without a policy entry as "pass-through". For this file
+the six pass-through rungs of `review` and `unspecified-low` are expected and listed in the test;
+any other message fails it:
+
+```bash
+EFFORT_POLICY_CHECK_EXPORT=<ai-terminal-config>/bifrost/routing-export.json \
+  go test ./plugins/routing/ -run TestEffortPolicyProductionAgainstRoutingExport -v
+```
+
 ## Logs
 
 Each matched attempt adds one routing engine log entry that starts with `effort-policy: `, with
 the virtual model, the rung, the client value (cut to 16 characters), the level and the effort
 written. The routing engine log has no debug level that is filtered out, so the entry is info.
+
+In the HTTP gateway the entries land in the `routing_engine_logs` column of `logs.db`, next to
+`routing_rule_name`, `provider`, `model` and `fallback_index`. Do not read the effort sent upstream
+from the `params` column: the logging plugin (order 3) runs its `PreLLMHook` before the routing
+plugin (order 5), so `params.reasoning` records the client value, not the policy value (seen in the
+production check below: the Opus row of `review` says `high` while the wire carried `xhigh`). Each
+attempt is its own row, and a row carries the request's routing log up to that attempt, so a later
+rung's row repeats the lines of the earlier rungs. The receiving side shows the wire value too: TeamClaude tags each Claude request with
+`[<model>·<output_config.effort>]` in its activity log (`GET /teamclaude/deck`, field `log`).
 
 ## Rollout and rollback
 
@@ -217,6 +268,10 @@ image back. An image without this code ignores the variable and the file.
 
 - Go: `go test ./plugins/routing/ -run 'EffortPolicy|CheckPolicy'` (no network; fake providers are
   local `httptest` servers).
+- Production policy on a built gateway: `tests/e2e/api/runners/effort-policy-production-check.sh
+  --image <tag>` (or `--binary <path>`), with the same local stub; no provider call. It checks the
+  wire effort of every rung of `review`, `unspecified-low` and an `explore` control, the startup
+  load line and the `effort-policy:` lines in the gateway's own `logs.db`.
 - Provider harness: folder `297. Effort policy per rung` in
   `tests/e2e/api/collections/provider-harness.json`, run against a local stub (see
   `tests/e2e/api/README.md`, "Effort policy per rung").
