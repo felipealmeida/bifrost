@@ -1,0 +1,22 @@
+{
+  "_comment": "Production effort policy candidate (expertise fork feature, docs/effort-policy.md, section 'Production policy'). Rules decided by Felipe on 2026-12-12, reconciled with production on 2026-12-27. The policy writes only rungs whose effort nothing downstream pins: Qwen (qwen-kv-router) is pinned to xhigh by the launcher (--reasoning-effort xhigh), the kv-router REASONING_EFFORT_MAP (every level -> xhigh) and FORCE_THINKING=true; the Terra/Luna fixed groups are pinned by LiteLLM fixed_effort_by_group. Those rungs pass through with the client value. No gate_header: only V2 OpenCode serves request these two models. Copy this file verbatim to ai-terminal-config bifrost/effort-policy.json.",
+  "version": 1,
+  "enabled": true,
+  "provider_aliases": {"chatgpt-xdpnet": "chatgpt", "chatgpt-pessoal": "chatgpt"},
+  "virtual_models": {
+    "unspecified-low": {
+      "_comment": "Sonnet 5.5 (last rung) at high. Since the #xhigh pin (2026-12-16) Sonnet receives xhigh, so this lowers that rung from xhigh to high. Qwen and the terra-medium groups pass through.",
+      "client": "ignore",
+      "rungs": [
+        {"provider": "teamclaude-canary", "model": "claude-sonnet-5-5", "effort": "high"}
+      ]
+    },
+    "review": {
+      "_comment": "Opus 5.5 at xhigh (the #high pin gives high). Weekly-reset order often makes Opus the primary of this chain. Astra keeps the client value (high); Qwen passes through and runs xhigh.",
+      "client": "ignore",
+      "rungs": [
+        {"provider": "teamclaude-canary", "model": "claude-opus-5-5", "effort": "xhigh"}
+      ]
+    }
+  }
+}
